@@ -1,0 +1,4 @@
+/target
+/data
+/static/vault-client.js
+/static/vault_client.wasm

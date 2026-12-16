@@ -1,0 +1,56 @@
+# Vault Runner for the browser
+
+A real-time version of Vault Runner: the game logic is Rust compiled to WebAssembly, and a small Rust
+server hosts the page and keeps a top-10 leaderboard. Together they use all eight libraries.
+
+```sh
+./build.sh                          # client (Rust -> wasm with Emscripten) + server
+./target/release/vault-server       # then open http://127.0.0.1:8080/
+./target/release/vault-server --help
+```
+
+You need Rust, `brew install emscripten`, and the `wasm32-unknown-emscripten` target (build.sh adds it).
+Share a map with `http://127.0.0.1:8080/?seed=1234`. Without the server, opening `static/index.html`
+through any web server still plays, but scores can't be saved.
+
+## How it plays
+
+- Arrow keys or WASD. Hold a key to keep moving: one tile every 130 ms. A quick tap moves one tile.
+- Every level is a new maze with loops in it. Grab every gem, then reach the door, which opens when the last gem is taken.
+- Guards wander the maze and chase you with A* once you're within 8 steps (they turn bright and show `!`).
+  They step every 400 ms on level 1, 30 ms faster each level (never faster than 180 ms), and
+  another guard arrives every 25 seconds.
+- Score: 10 per gem, 100 × level for each door, plus a speed bonus of up to 180 for a quick level.
+- When you're caught, type a name and save the score. The server keeps the best 10.
+
+## What runs where
+
+| Part | Libraries |
+|---|---|
+| `client/` (WebAssembly) | **Playgrid** maze generation, seeded random numbers, A* for the guards · **Hostwell** tick-driven scheduler (player steps, guard steps, reinforcements), queued event bus, route cache, logger to the browser console · **Dataforge** writes the score submission · **Packetra** reads `?seed=` from the page URL |
+| `server/` (native) | **Packetra** TCP listener and HTTP parsing · **Synqra** worker thread pool, mutex, atomic request counter · **Hostwell** `server.ini` + `VAULT_SERVER_*` config, console and JSON file logs, event bus, housekeeping scheduler, cached leaderboard response · **Devfoundry** command line, request timing · **Dataforge** JSON in and out, the leaderboard file · **Lockspan** server key, HMAC-signed run tokens, signed leaderboard file · **Metrikly** run ids, timestamps, UTF-8 name checks · **Playgrid** random seeds for new maps |
+| `static/` | `index.html` and `game.js`: input, canvas drawing, leaderboard panel. build.sh copies `vault-client.js` and `vault_client.wasm` here. |
+
+## Server API
+
+| Request | Answer |
+|---|---|
+| `POST /api/start[?seed=N]` | `{"token": "...", "seed": N}`: a signed token for this run |
+| `GET /api/scores` | the top 10: `[{"name", "score", "level", "when"}]` |
+| `POST /api/scores` with `{"token", "name", "score", "level"}` | `{"rank": R, "scores": [...]}`, where rank 0 means not in the top 10 |
+
+The server rejects a score if its token is forged, expired (3 hours) or already used. It also
+rejects scores above what the level allows, runs shorter than 5 seconds per level, and names that
+aren't 1 to 16 characters. Scores are checked for plausibility, not replayed, so a determined
+cheater could still post a believable fake score.
+
+Data goes in `data/` (change it with `--data`): `leaderboard.json` and `leaderboard.sig`, which hold
+the board and its HMAC, plus `server.key` and `server.log`. If the board is edited by hand, the
+server notices and starts a fresh one. Options: `--host`, `--port`, `--static`, `--data`, `--threads`, or the
+same keys under `[server]` in `server.ini`, or `VAULT_SERVER_PORT=9000` and similar.
+
+## Notes
+
+- The C libraries compile for the browser as they are. The one workaround is in build.sh: Emscripten
+  hides functions by default, so bindgen is given `-fvisibility=default` or it finds no functions.
+- The client is single-threaded (no Synqra there); the server uses the thread pool.

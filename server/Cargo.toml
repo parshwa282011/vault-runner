@@ -1,0 +1,16 @@
+[package]
+name = "vault-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Vault Runner web server: serves the game and keeps the top-10 leaderboard"
+
+[dependencies]
+parshwa-dataforge = "=0.2.0"
+devfoundry = "=0.2.0"
+hostwell = "=0.2.0"
+lockspan = "=0.2.0"
+metrikly = "=0.2.0"
+packetra = "=0.2.0"
+playgrid = "=0.2.0"
+synqra = "=0.2.0"

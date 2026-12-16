@@ -1,0 +1,258 @@
+// Vault Runner page: input, drawing and the leaderboard. The game itself runs in
+// vault-client.wasm (Rust + the Parshwa libraries); this file only talks to it.
+//
+// vr_state() layout (int32): 0 width, 1 height, 2 status (1 playing, 2 over), 3 level, 4 score,
+// 5 gems left, 6 gems total, 7-8 player x/y, 9-10 exit x/y, 11 exit open, 12 guard count,
+// 13 gem count, 14 guard step ms, 15 player step ms, 16 seed, 17 seconds in level,
+// then guards (x, y, chasing) and gems (x, y).
+
+// Emscripten's loader (vault-client.js) reads the global Module; everything else stays private.
+var Module = {
+  print: text => console.log(text),
+  printErr: text => console.warn(text),
+  onRuntimeInitialized() { window.vaultReady(); },
+};
+
+(() => {
+"use strict";
+
+const TILE = 24;
+const $ = id => document.getElementById(id);
+const canvas = $("map"), ctx = canvas.getContext("2d");
+let M = null, run = null, view = null, last = 0, submitted = false, online = true;
+
+window.vaultReady = () => {
+  M = Module;
+  $("play").disabled = false;
+  $("play").textContent = "Play";
+  loadBoard();
+};
+
+// ---------------------------------------------------------------- talking to the wasm module
+function cstr(text) {
+  const size = M.lengthBytesUTF8(text) + 1, p = M._malloc(size);
+  M.stringToUTF8(text, p, size);
+  return p;
+}
+
+function withStr(texts, fn) {
+  const ptrs = texts.map(cstr);
+  try { return fn(...ptrs); } finally { ptrs.forEach(p => M._free(p)); }
+}
+
+function readState() {
+  const p = M._vr_state() >> 2, h = M.HEAP32;
+  const s = { w: h[p], h: h[p + 1], status: h[p + 2], level: h[p + 3], score: h[p + 4], gemsLeft: h[p + 5],
+              gemsTotal: h[p + 6], player: [h[p + 7], h[p + 8]], exit: [h[p + 9], h[p + 10]], open: h[p + 11],
+              seed: h[p + 16], seconds: h[p + 17], guardMs: h[p + 14], playerMs: h[p + 15], guards: [], gems: [] };
+  let i = p + 18;
+  for (let g = 0; g < h[p + 12]; g++, i += 3) s.guards.push({ x: h[i], y: h[i + 1], chasing: h[i + 2] });
+  for (let g = 0; g < h[p + 13]; g++, i += 2) s.gems.push([h[i], h[i + 1]]);
+  const t = M._vr_tiles();
+  s.tiles = M.HEAPU8.slice(t, t + s.w * s.h);
+  return s;
+}
+
+// ---------------------------------------------------------------- server
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : { method: "POST", body, headers: { "Content-Type": "application/json" } });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+async function loadBoard(highlight) {
+  try {
+    showBoard(await api("/api/scores"), highlight);
+  } catch {
+    online = false;
+    $("board").innerHTML = '<li class="empty" style="display:block">Leaderboard offline: start vault-server to save scores.</li>';
+  }
+}
+
+function showBoard(scores, highlight) {
+  const board = $("board");
+  board.innerHTML = "";
+  if (!scores.length) board.innerHTML = '<li class="empty" style="display:block">No scores yet. Be the first!</li>';
+  scores.forEach((s, i) => {
+    const li = document.createElement("li");
+    if (i + 1 === highlight) li.className = "me";
+    const name = document.createElement("span"); name.textContent = s.name;
+    const score = document.createElement("b"); score.textContent = s.score;
+    const lvl = document.createElement("span"); lvl.className = "lvl"; lvl.textContent = `level ${s.level} · ${(s.when || "").slice(0, 10)}`;
+    li.append(name, score, lvl);
+    board.append(li);
+  });
+}
+
+// ---------------------------------------------------------------- game flow
+async function start() {
+  const wanted = withStr([location.href], url => M._vr_seed_from_url(url));
+  run = null;
+  try {
+    run = await api("/api/start" + (wanted ? `?seed=${wanted}` : ""), "");
+  } catch {
+    online = false;
+  }
+  const seed = run ? run.seed : (wanted || 1 + Math.floor(Math.random() * 999999));
+  M._vr_start(seed, performance.now());
+  view = null;
+  submitted = false;
+  $("start").hidden = true;
+  $("over").hidden = true;
+  $("seed").textContent = `map #${seed}`;
+  canvas.focus();
+}
+
+function gameOver(s) {
+  $("final").textContent = s.score;
+  $("summary").textContent = `Level ${s.level}, ${s.gemsTotal - s.gemsLeft} of ${s.gemsTotal} gems on this floor. Map #${s.seed}.`;
+  $("msg").textContent = online && run ? "" : "Leaderboard offline: this score can't be saved.";
+  $("submit").disabled = !(online && run);
+  $("name").value = localStorage.getItem("vault-name") || "";
+  $("over").hidden = false;
+  if (online && run) $("name").focus();
+}
+
+async function submit() {
+  const name = $("name").value.trim();
+  if (!name) { $("msg").textContent = "Type a name first."; return; }
+  if (submitted) return;
+  localStorage.setItem("vault-name", name);
+  $("submit").disabled = true;
+  const body = withStr([run.token, name], (t, n) => M.UTF8ToString(M._vr_submit_json(t, n)));
+  try {
+    const result = await api("/api/scores", body);
+    submitted = true;
+    showBoard(result.scores, result.rank);
+    $("msg").textContent = result.rank ? `Saved: you're #${result.rank}!` : "Saved, but it's not in the top 10 this time.";
+    $("msg").style.color = "var(--green)";
+  } catch (e) {
+    $("msg").textContent = e.message;
+    $("msg").style.color = "";
+    $("submit").disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------- input
+const KEYS = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 3, KeyA: 3, ArrowRight: 4, KeyD: 4 };
+addEventListener("keydown", e => {
+  if (document.activeElement === $("name")) { if (e.key === "Enter") submit(); return; }
+  const dir = KEYS[e.code];
+  if (dir && M) { e.preventDefault(); if (!e.repeat) M._vr_input(dir, 1); }
+  if (e.key === "Enter" && !$("start").hidden && M) start();
+});
+addEventListener("keyup", e => { const dir = KEYS[e.code]; if (dir && M) M._vr_input(dir, 0); });
+for (const b of document.querySelectorAll("#pad button")) {
+  const dir = +b.dataset.dir;
+  b.addEventListener("pointerdown", e => { e.preventDefault(); M && M._vr_input(dir, 1); });
+  for (const up of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(up, () => M && M._vr_input(dir, 0));
+}
+$("play").onclick = start;
+$("again").onclick = start;
+$("submit").onclick = submit;
+
+// ---------------------------------------------------------------- drawing
+function smooth(from, to, dt, speed) {
+  const k = 1 - Math.exp(-dt * speed);
+  return from + (to - from) * k;
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (!M || !$("start").hidden) { drawIdle(now); return; }
+  M._vr_tick(now);
+  const events = M.UTF8ToString(M._vr_events());
+  const s = readState();
+  if (!view || view.level !== s.level) {
+    view = { level: s.level, player: [...s.player], guards: s.guards.map(g => [g.x, g.y]), flash: 0 };
+  }
+  while (view.guards.length < s.guards.length) view.guards.push([s.guards[view.guards.length].x, s.guards[view.guards.length].y]);
+  view.player = view.player.map((v, i) => smooth(v, s.player[i], dt, 1000 / s.playerMs * 2.2));
+  view.guards = view.guards.map((g, n) => g.map((v, i) => smooth(v, i ? s.guards[n].y : s.guards[n].x, dt, 1000 / s.guardMs * 2.2)));
+  if (events.includes("gem")) view.flash = 1;
+  view.flash = Math.max(0, view.flash - dt * 3);
+  draw(s, now);
+  $("level").textContent = s.level;
+  $("score").textContent = s.score;
+  $("gems").textContent = `${s.gemsTotal - s.gemsLeft}/${s.gemsTotal}`;
+  $("guards").textContent = s.guards.length;
+  $("time").textContent = s.seconds;
+  if (s.status === 2 && $("over").hidden) gameOver(s);
+}
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = 31 * TILE * ratio;
+  canvas.height = 17 * TILE * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+}
+
+function draw(s, now) {
+  ctx.fillStyle = "#0e1220";
+  ctx.fillRect(0, 0, s.w * TILE, s.h * TILE);
+  for (let y = 0; y < s.h; y++) {
+    for (let x = 0; x < s.w; x++) {
+      if (s.tiles[y * s.w + x]) {
+        ctx.fillStyle = "#2a3350";
+        ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+        ctx.fillStyle = "#38436a";
+        ctx.fillRect(x * TILE, y * TILE, TILE, 4);
+      } else if ((x + y) % 2 === 0) {
+        ctx.fillStyle = "#111628";
+        ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+      }
+    }
+  }
+  // exit door
+  const [ex, ey] = s.exit, pulse = 0.5 + 0.5 * Math.sin(now / 250);
+  ctx.fillStyle = s.open ? `rgba(95,224,138,${0.55 + 0.45 * pulse})` : "#3b4256";
+  ctx.fillRect(ex * TILE + 4, ey * TILE + 2, TILE - 8, TILE - 4);
+  ctx.fillStyle = s.open ? "#0e1220" : "#7a8199";
+  ctx.fillRect(ex * TILE + TILE - 10, ey * TILE + TILE / 2, 3, 3);
+  // gems
+  for (const [gx, gy] of s.gems) {
+    const cx = gx * TILE + TILE / 2, cy = gy * TILE + TILE / 2, r = 6 + Math.sin(now / 200 + gx + gy);
+    ctx.fillStyle = "#f5c542";
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r, cy); ctx.lineTo(cx, cy + r); ctx.lineTo(cx - r, cy);
+    ctx.fill();
+  }
+  // guards
+  s.guards.forEach((g, n) => {
+    const [vx, vy] = view.guards[n];
+    const cx = vx * TILE + TILE / 2, cy = vy * TILE + TILE / 2;
+    if (g.chasing) {
+      ctx.fillStyle = "rgba(255,93,93,0.12)";
+      ctx.beginPath(); ctx.arc(cx, cy, TILE * 1.4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = g.chasing ? "#ff5d5d" : "#b54a55";
+    ctx.beginPath(); ctx.arc(cx, cy, TILE * 0.38, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#0e1220";
+    ctx.fillRect(cx - 5, cy - 3, 3, 3); ctx.fillRect(cx + 2, cy - 3, 3, 3);
+    if (g.chasing) { ctx.fillStyle = "#ffd1d1"; ctx.font = "bold 12px system-ui"; ctx.fillText("!", cx - 2, cy - 11); }
+  });
+  // player
+  const px = view.player[0] * TILE + TILE / 2, py = view.player[1] * TILE + TILE / 2;
+  ctx.fillStyle = view.flash > 0 ? `rgba(245,197,66,${0.35 * view.flash})` : "rgba(79,216,232,0.15)";
+  ctx.beginPath(); ctx.arc(px, py, TILE * (0.7 + 0.4 * view.flash), 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#4fd8e8";
+  ctx.beginPath(); ctx.arc(px, py, TILE * 0.36, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawIdle(now) {
+  ctx.fillStyle = "#0e1220";
+  ctx.fillRect(0, 0, 31 * TILE, 17 * TILE);
+  ctx.strokeStyle = "rgba(245,197,66,0.08)";
+  for (let i = 0; i < 12; i++) {
+    ctx.beginPath(); ctx.arc(372, 204, ((now / 40 + i * 40) % 480), 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+resize();
+addEventListener("resize", resize);
+requestAnimationFrame(frame);
+window.vaultState = () => readState(); // handy in the browser console
+})();

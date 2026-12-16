@@ -1,0 +1,12 @@
+[package]
+name = "vault-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Vault Runner browser client (WebAssembly via Emscripten)"
+
+[dependencies]
+playgrid = "=0.2.0"
+hostwell = "=0.2.0"
+parshwa-dataforge = "=0.2.0"
+packetra = "=0.2.0"
