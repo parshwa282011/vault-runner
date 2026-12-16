@@ -146,10 +146,21 @@ addEventListener("keydown", e => {
   if (e.key === "Enter" && !$("start").hidden && M) start();
 });
 addEventListener("keyup", e => { const dir = KEYS[e.code]; if (dir && M) M._vr_input(dir, 0); });
+// Phones and tablets get on-screen direction buttons (hold to keep moving, tap for one step).
+const mobile = matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0 ||
+               /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+document.body.classList.toggle("mobile", mobile);
 for (const b of document.querySelectorAll("#pad button")) {
   const dir = +b.dataset.dir;
-  b.addEventListener("pointerdown", e => { e.preventDefault(); M && M._vr_input(dir, 1); });
-  for (const up of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(up, () => M && M._vr_input(dir, 0));
+  b.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    b.setPointerCapture(e.pointerId); // keep the press even if the finger slides a little
+    b.classList.add("down");
+    if (M) M._vr_input(dir, 1);
+  });
+  const release = () => { b.classList.remove("down"); if (M) M._vr_input(dir, 0); };
+  for (const up of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(up, release);
+  b.addEventListener("contextmenu", e => e.preventDefault()); // no long-press menu
 }
 $("play").onclick = start;
 $("again").onclick = start;

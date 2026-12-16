@@ -46,9 +46,18 @@
   .msg { min-height: 20px; color: var(--red); font-size: 14px; }
   .legend { margin-top: 16px; color: var(--dim); font-size: 13px; display: grid; gap: 4px; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
-  .pad { display: none; grid-template-columns: repeat(3, 56px); gap: 6px; justify-content: center; margin-top: 10px; }
-  .pad button { padding: 14px 0; background: #1d2538; color: var(--text); }
-  @media (pointer: coarse) { .pad { display: grid; } }
+  /* Direction buttons: shown only when the page detects a phone or tablet (body.mobile). */
+  .pad { display: none; grid-template-columns: repeat(3, 76px); grid-template-rows: repeat(2, 64px); gap: 8px;
+         justify-content: center; margin: 12px 0 4px; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .pad button { padding: 0; font-size: 26px; background: #1d2538; color: var(--text); border: 1px solid var(--line);
+                border-radius: 12px; touch-action: none; -webkit-tap-highlight-color: transparent; }
+  .pad button.down { background: var(--gold); color: #1a1405; }
+  body.mobile { touch-action: manipulation; }
+  body.mobile .pad { display: grid; }
+  body.mobile .keys-hint { display: none; }
+  body:not(.mobile) .touch-hint { display: none; }
+  @media (max-width: 600px) { main { padding: 10px; gap: 12px; } h1 { font-size: 22px; } .stage { padding: 6px; }
+                              .overlay { inset: 6px; } .hud { gap: 12px; font-size: 14px; } }
   @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -56,7 +65,7 @@
 <main>
   <header>
     <h1>Vault <span>Runner</span></h1>
-    <div class="hint">Arrow keys or WASD to move. Grab every <span style="color:var(--gold)">gem</span>, then reach the open door. Guards chase you when you get close.</div>
+    <div class="hint"><span class="keys-hint">Arrow keys or WASD to move.</span><span class="touch-hint">Use the arrow buttons under the map to move.</span> Grab every <span style="color:var(--gold)">gem</span>, then reach the open door. Guards chase you when you get close.</div>
   </header>
 
   <section class="stage">
@@ -70,8 +79,8 @@
       <span class="hint" id="seed"></span>
     </div>
     <div class="pad" id="pad">
-      <span></span><button data-dir="1">▲</button><span></span>
-      <button data-dir="3">◀</button><button data-dir="2">▼</button><button data-dir="4">▶</button>
+      <span></span><button data-dir="1" aria-label="Up">▲</button><span></span>
+      <button data-dir="3" aria-label="Left">◀</button><button data-dir="2" aria-label="Down">▼</button><button data-dir="4" aria-label="Right">▶</button>
     </div>
 
     <div class="overlay" id="start">
