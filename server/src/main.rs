@@ -8,6 +8,10 @@
 //!   GET  /api/scores    [{"name": ..., "score": ..., "level": ..., "when": ...}, ...] (top 10)
 //!   POST /api/scores    {"token", "name", "score", "level"} -> {"rank": R, "scores": [...]}
 //!
+//! `--mode static` serves only the page, `--mode api` only /api/* (with CORS so a page on another
+//! host can call it), `--mode all` both. Each visitor (by IP; behind Cloudflare the
+//! CF-Connecting-IP header) may save one score per 30 s and make 60 API requests a minute.
+//!
 //! Libraries used:
 //!   Packetra    TCP listener, HTTP request parsing, query strings
 //!   Synqra      thread pool for connections, mutex for shared state, atomic request counter
@@ -68,10 +72,32 @@ struct Run {
     used: bool,
 }
 
+/// Per-visitor token buckets (Packetra): score submissions and API requests in general.
+struct Limits {
+    submit: pk::pk_rate_limiter,
+    api: pk::pk_rate_limiter,
+}
+
 struct State {
     scores: Vec<Entry>,
     runs: HashMap<String, Run>,
+    limits: HashMap<String, Limits>,
     rng: pg::pg_rng,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    All,
+    Static,
+    Api,
+}
+
+struct Policy {
+    mode: Mode,
+    cors_origin: String,
+    ip_header: String,
+    submit_every_s: f64,
+    api_per_minute: f64,
 }
 
 struct Server {
@@ -85,6 +111,7 @@ struct Server {
     key: [u8; 32],
     static_dir: PathBuf,
     data_dir: PathBuf,
+    policy: Policy,
 }
 
 // The raw pointers are thread-safe Hostwell/Synqra objects; `state` is only touched under `lock`.
@@ -121,6 +148,28 @@ impl Server {
     fn token_tag(&self, run: &str, seed: u32, issued_ms: u64) -> [u8; 32] {
         self.hmac(format!("{run}|{seed}|{issued_ms}").as_bytes())
     }
+}
+
+/// Takes a token for `ip`; Err(seconds to wait) when the visitor is over the limit.
+fn rate_limit(server: &Server, ip: &str, submit: bool) -> Result<(), u32> {
+    let now = now_ms() as i64;
+    let p = &server.policy;
+    server.locked(|state| {
+        let limits = state.limits.entry(ip.to_string()).or_insert_with(|| unsafe {
+            let mut l = Limits { submit: pk::pk_rate_limiter::default(), api: pk::pk_rate_limiter::default() };
+            let _ = pk::pk_rate_limiter_init(&mut l.submit, 1.0 / p.submit_every_s, 1.0, now);
+            let _ = pk::pk_rate_limiter_init(&mut l.api, p.api_per_minute / 60.0, p.api_per_minute, now);
+            l
+        });
+        let bucket = if submit { &mut limits.submit } else { &mut limits.api };
+        unsafe {
+            if pk::pk_rate_limiter_try_at(bucket, 1.0, now) {
+                Ok(())
+            } else {
+                Err(pk::pk_rate_limiter_wait_ms_at(bucket, 1.0, now).div_ceil(1000).max(1))
+            }
+        }
+    })
 }
 
 fn now_ms() -> u64 {
@@ -322,10 +371,11 @@ struct Response {
     status: i32,
     content_type: &'static str,
     body: Vec<u8>,
+    extra: String,
 }
 
 fn json_response(status: i32, body: Vec<u8>) -> Response {
-    Response { status, content_type: "application/json", body }
+    Response { status, content_type: "application/json", body, extra: String::new() }
 }
 
 fn error(status: i32, message: &str) -> Response {
@@ -456,24 +506,68 @@ fn static_file(server: &Server, path: &str) -> Response {
         _ => "application/octet-stream",
     };
     match std::fs::read(server.static_dir.join(relative)) {
-        Ok(body) => Response { status: 200, content_type, body },
+        Ok(body) => Response { status: 200, content_type, body, extra: String::new() },
         Err(_) => error(404, "not found"),
     }
 }
 
-fn route(server: &Server, method: &str, target: &str, body: &[u8]) -> Response {
+fn route(server: &Server, ip: &str, method: &str, target: &str, body: &[u8]) -> Response {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    match (method, path) {
-        ("GET", "/api/scores") => json_response(200, scores_body(server)),
-        ("POST", "/api/scores") => submit_score(server, body),
-        ("POST", "/api/start") => start_run(server, query),
-        ("GET" | "HEAD", _) => static_file(server, path),
+    let mode = server.policy.mode;
+    if path.starts_with("/api/") {
+        if mode == Mode::Static {
+            return error(404, "not found");
+        }
+        if method == "OPTIONS" {
+            // CORS preflight: the page may live on another host.
+            let mut r = json_response(204, Vec::new());
+            r.extra = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 86400\r\n".into();
+            return r;
+        }
+        let submit = method == "POST" && path == "/api/scores";
+        if let Err(wait) = rate_limit(server, ip, false).and_then(|()| if submit { rate_limit(server, ip, true) } else { Ok(()) }) {
+            let what = if submit { "one score per 30 seconds" } else { "too many requests" };
+            let mut r = error(429, &format!("{what}: try again in {wait} s"));
+            r.extra = format!("Retry-After: {wait}\r\n");
+            return r;
+        }
+        return match (method, path) {
+            ("GET", "/api/scores") => json_response(200, scores_body(server)),
+            ("POST", "/api/scores") => submit_score(server, body),
+            ("POST", "/api/start") => start_run(server, query),
+            _ => error(405, "method not allowed"),
+        };
+    }
+    match (mode, method) {
+        (Mode::Api, _) => error(404, "not found"),
+        (_, "GET" | "HEAD") => static_file(server, path),
         _ => error(405, "method not allowed"),
     }
 }
 
+/// The visitor's address: the proxy header (CF-Connecting-IP by default) if present, else the peer.
+unsafe fn client_ip(server: &Server, headers: *mut pk::pk_http_headers, peer: &pk::pk_address) -> String {
+    if !server.policy.ip_header.is_empty() {
+        let name = cs(&server.policy.ip_header);
+        let value = pk::pk_http_headers_get(headers, name.as_ptr());
+        if !value.is_null() {
+            let text = CStr::from_ptr(value).to_string_lossy();
+            let first = text.split(',').next().unwrap_or("").trim();
+            if !first.is_empty() && first.len() <= 64 {
+                return first.to_string();
+            }
+        }
+    }
+    let mut out = [0 as c_char; 80];
+    let mut written = 0usize;
+    if pk::pk_address_format(peer, false, out.as_mut_ptr(), out.len(), &mut written) != pk::PK_OK {
+        return "unknown".into();
+    }
+    String::from_utf8_lossy(std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), written)).into_owned()
+}
+
 /// Reads one request, answers it and closes the connection.
-unsafe fn handle(server: &Server, socket: *mut pk::pk_socket) {
+unsafe fn handle(server: &Server, socket: *mut pk::pk_socket, peer: &pk::pk_address) {
     let mut timer = dv::dv_timer::default();
     dv::dv_timer_start(&mut timer);
     let _ = sq::sq_atomic_i64_fetch_add(&*server.requests as *const _ as *mut _, 1);
@@ -504,6 +598,7 @@ unsafe fn handle(server: &Server, socket: *mut pk::pk_socket) {
     };
     let span = |s: pk::pk_span| String::from_utf8_lossy(std::slice::from_raw_parts(s.data.cast::<u8>(), s.length)).into_owned();
     let (method, target) = if response.is_none() { (span(head.method), span(head.target)) } else { (String::new(), String::new()) };
+    let ip = client_ip(server, headers, peer);
     let response = response.unwrap_or_else(|| {
         let length_name = cs("Content-Length");
         let length_value = pk::pk_http_headers_get(headers, length_name.as_ptr());
@@ -518,14 +613,16 @@ unsafe fn handle(server: &Server, socket: *mut pk::pk_socket) {
             }
             data.extend_from_slice(&chunk[..received]);
         }
-        route(server, &method, &target, &data[head_length..head_length + length])
+        route(server, &ip, &method, &target, &data[head_length..head_length + length])
     });
     let reason = CStr::from_ptr(pk::pk_http_status_text(response.status)).to_string_lossy();
+    let cors = if target.starts_with("/api/") { format!("Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n", server.policy.cors_origin) } else { String::new() };
     let head_text = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{cors}{}\r\n",
         response.status,
         response.content_type,
-        response.body.len()
+        response.body.len(),
+        response.extra
     );
     let _ = pk::pk_socket_write_all(socket, head_text.as_ptr().cast(), head_text.len(), 5000);
     if method != "HEAD" {
@@ -538,7 +635,7 @@ unsafe fn handle(server: &Server, socket: *mut pk::pk_socket) {
         server.log(
             hw::HW_LOG_INFO,
             "request",
-            &[("method", method), ("path", target), ("status", response.status.to_string()), ("us", micros.to_string())],
+            &[("method", method), ("path", target), ("status", response.status.to_string()), ("ip", ip), ("us", micros.to_string())],
         );
     }
 }
@@ -546,11 +643,12 @@ unsafe fn handle(server: &Server, socket: *mut pk::pk_socket) {
 struct Job {
     server: *const Server,
     socket: *mut pk::pk_socket,
+    peer: pk::pk_address,
 }
 
 unsafe extern "C" fn connection_task(arg: *mut c_void) {
     let job = Box::from_raw(arg as *mut Job);
-    handle(&*job.server, job.socket);
+    handle(&*job.server, job.socket, &job.peer);
 }
 
 unsafe extern "C" fn on_score(user_data: *mut c_void, event: *const hw::hw_event) -> hw::hw_event_action {
@@ -568,6 +666,8 @@ unsafe extern "C" fn housekeeping(user_data: *mut c_void, _id: u64, _now: u64) {
     let (removed, active) = server.locked(|state| {
         let before = state.runs.len();
         state.runs.retain(|_, r| now.saturating_sub(r.issued_ms) < TOKEN_LIFETIME_MS);
+        // Forget visitors idle for 10 minutes (their buckets are full again by then).
+        state.limits.retain(|_, l| (now as i64) - l.api.updated_ms.max(l.submit.updated_ms) < 600_000);
         (before - state.runs.len(), state.runs.len())
     });
     let requests = sq::sq_atomic_i64_load(&*server.requests as *const _ as *mut _);
@@ -581,6 +681,7 @@ struct Options {
     static_dir: String,
     data_dir: String,
     threads: i64,
+    policy: Policy,
 }
 
 fn parse_args(config: *mut hw::hw_config) -> Options {
@@ -596,6 +697,8 @@ fn parse_args(config: *mut hw::hw_config) -> Options {
             ("static", b's', dv::DV_CLI_STRING, "Folder with index.html and the game files (server.static)"),
             ("data", b'd', dv::DV_CLI_STRING, "Folder for the leaderboard and key (server.data)"),
             ("threads", b't', dv::DV_CLI_INT, "Worker threads (server.threads)"),
+            ("mode", b'm', dv::DV_CLI_STRING, "all, static (the page only) or api (/api/* only) (server.mode)"),
+            ("cors", b'c', dv::DV_CLI_STRING, "Access-Control-Allow-Origin for the API (server.cors_origin)"),
         ];
         let mut keep = Vec::new();
         for (name, short, kind, help) in options {
@@ -644,10 +747,30 @@ fn parse_args(config: *mut hw::hw_config) -> Options {
             static_dir: text("static", "server.static"),
             data_dir: text("data", "server.data"),
             threads: int("threads", "server.threads"),
+            policy: Policy {
+                mode: match text("mode", "server.mode").as_str() {
+                    "all" => Mode::All,
+                    "static" => Mode::Static,
+                    "api" => Mode::Api,
+                    other => fail(&format!("--mode must be all, static or api, not '{other}'")),
+                },
+                cors_origin: text("cors", "server.cors_origin"),
+                ip_header: text("", "server.client_ip_header"),
+                submit_every_s: int("", "server.submit_every_s").max(1) as f64,
+                api_per_minute: int("", "server.api_per_minute").max(1) as f64,
+            },
         };
         dv::dv_cli_free(cli);
         drop(keep);
         options
+    }
+}
+
+fn options_mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::All => "all",
+        Mode::Static => "static",
+        Mode::Api => "api",
     }
 }
 
@@ -657,7 +780,18 @@ fn main() {
         if hw::hw_config_create(&mut config) != hw::HW_OK {
             fail("hw_config_create failed");
         }
-        for (key, value) in [("server.host", "127.0.0.1"), ("server.port", "8080"), ("server.static", "static"), ("server.data", "data"), ("server.threads", "4")] {
+        for (key, value) in [
+            ("server.host", "127.0.0.1"),
+            ("server.port", "8080"),
+            ("server.static", "static"),
+            ("server.data", "data"),
+            ("server.threads", "4"),
+            ("server.mode", "all"),
+            ("server.cors_origin", "*"),
+            ("server.client_ip_header", "CF-Connecting-IP"),
+            ("server.submit_every_s", "30"),
+            ("server.api_per_minute", "60"),
+        ] {
             let (k, v) = (cs(key), cs(value));
             let _ = hw::hw_config_set_default(config, k.as_ptr(), v.as_ptr());
         }
@@ -692,7 +826,7 @@ fn main() {
         pg::pg_rng_seed(&mut rng, now_ms());
         let mut server = Box::new(Server {
             lock,
-            state: UnsafeCell::new(State { scores: Vec::new(), runs: HashMap::new(), rng }),
+            state: UnsafeCell::new(State { scores: Vec::new(), runs: HashMap::new(), limits: HashMap::new(), rng }),
             requests: Box::default(),
             log,
             cache,
@@ -701,6 +835,7 @@ fn main() {
             key: load_key(&data_dir),
             static_dir: PathBuf::from(&options.static_dir),
             data_dir,
+            policy: options.policy,
         });
         let score_name = cs("score");
         let _ = hw::hw_event_bus_register_type(bus, score_name.as_ptr(), &mut server.score_event);
@@ -728,11 +863,15 @@ fn main() {
         if pk::pk_tcp_listen(ptr::null(), &address, 128, &mut listener) != pk::PK_OK {
             fail(&format!("cannot listen on {}:{} (in use?)", options.host, options.port));
         }
-        let static_ok = server.static_dir.join("index.html").exists() && server.static_dir.join("vault-client.js").exists();
+        let static_ok = server.policy.mode == Mode::Api || (server.static_dir.join("index.html").exists() && server.static_dir.join("vault-client.js").exists());
         server.log(
             hw::HW_LOG_INFO,
             "listening",
-            &[("url", format!("http://{}:{}/", options.host, options.port)), ("scores", server.locked(|s| s.scores.len()).to_string())],
+            &[
+                ("url", format!("http://{}:{}/", options.host, options.port)),
+                ("mode", options_mode_name(server.policy.mode).into()),
+                ("scores", server.locked(|s| s.scores.len()).to_string()),
+            ],
         );
         if !static_ok {
             server.log(hw::HW_LOG_WARN, "game files missing: run ./build.sh first", &[("static", server.static_dir.display().to_string())]);
@@ -742,7 +881,7 @@ fn main() {
             let mut peer = pk::pk_address::default();
             let status = pk::pk_tcp_accept(listener, 500, &mut socket, &mut peer);
             if status == pk::PK_OK {
-                let job = Box::into_raw(Box::new(Job { server, socket }));
+                let job = Box::into_raw(Box::new(Job { server, socket, peer }));
                 if sq::sq_pool_submit(pool, Some(connection_task), job.cast()) != sq::SQ_OK {
                     let job = Box::from_raw(job);
                     pk::pk_socket_close(job.socket);

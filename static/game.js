@@ -54,8 +54,11 @@ function readState() {
 }
 
 // ---------------------------------------------------------------- server
+// Where the API lives: config.js sets window.VAULT_API (empty = the same server as this page).
+const API_BASE = (window.VAULT_API || "").replace(/\/$/, "");
+
 async function api(path, body) {
-  const response = await fetch(path, body === undefined ? {} : { method: "POST", body, headers: { "Content-Type": "application/json" } });
+  const response = await fetch(API_BASE + path, body === undefined ? {} : { method: "POST", body, headers: { "Content-Type": "application/json" } });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || response.statusText);
   return data;

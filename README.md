@@ -49,6 +49,27 @@ the board and its HMAC, plus `server.key` and `server.log`. If the board is edit
 server notices and starts a fresh one. Options: `--host`, `--port`, `--static`, `--data`, `--threads`, or the
 same keys under `[server]` in `server.ini`, or `VAULT_SERVER_PORT=9000` and similar.
 
+## Running the page and the API separately
+
+`--mode static` serves only the page, `--mode api` only `/api/*`, and `--mode all` (the default) both.
+To put them on different hosts, set the API address in `static/config.js`, for example
+`window.VAULT_API = "https://mini.api.example.com";`. API responses send
+`Access-Control-Allow-Origin: *`, so a page on another host can call the API; change that with `--cors`.
+
+```sh
+vault-server --mode static --host 0.0.0.0 --port 8000 --data /var/lib/vault-runner/web
+vault-server --mode api    --host 0.0.0.0 --port 8001 --data /var/lib/vault-runner/api
+```
+
+## Rate limits
+
+Each visitor may save **one score every 30 seconds** and make **60 API requests a minute**. Over the
+limit, the API answers `429` with `Retry-After`. Visitors are told apart by the `CF-Connecting-IP` header
+when there is one (Cloudflare sets it), otherwise by their address. Change the limits with
+`server.submit_every_s`, `server.api_per_minute` and `server.client_ip_header` in `server.ini`.
+Anyone who can reach the API directly can send that header themselves, so with Cloudflare in front,
+only allow the API port from Cloudflare.
+
 ## Notes
 
 - The C libraries compile for the browser as they are. The one workaround is in build.sh: Emscripten
