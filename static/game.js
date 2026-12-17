@@ -19,8 +19,7 @@ var Module = {
 const TILE = 24;
 const $ = id => document.getElementById(id);
 const canvas = $("map"), ctx = canvas.getContext("2d");
-// ?debug=true: draws each guard's route and target, and Z stops the guards for 5 s (practice only:
-// debug runs can't be saved to the leaderboard).
+// ?debug=true: draws each guard's route and target, and Z stops the guards for 5 s.
 const DEBUG = new URLSearchParams(location.search).get("debug") === "true";
 const FREEZE_MS = 5000;
 let M = null, run = null, view = null, last = 0, submitted = false, online = true;
@@ -114,9 +113,8 @@ async function start() {
 function gameOver(s) {
   $("final").textContent = s.score;
   $("summary").textContent = `Level ${s.level}, ${s.gemsTotal - s.gemsLeft} of ${s.gemsTotal} gems on this floor. Map #${s.seed}.`;
-  const saveable = online && run && !DEBUG;
-  $("msg").textContent = DEBUG ? "Debug run: scores aren't saved to the leaderboard." :
-                         saveable ? "" : "Leaderboard offline: this score can't be saved.";
+  const saveable = online && run;
+  $("msg").textContent = saveable ? "" : "Leaderboard offline: this score can't be saved.";
   $("submit").disabled = !saveable;
   $("name").value = localStorage.getItem("vault-name") || "";
   $("over").hidden = false;
@@ -126,7 +124,7 @@ function gameOver(s) {
 async function submit() {
   const name = $("name").value.trim();
   if (!name) { $("msg").textContent = "Type a name first."; return; }
-  if (submitted || DEBUG) return;
+  if (submitted) return;
   localStorage.setItem("vault-name", name);
   $("submit").disabled = true;
   const body = withStr([run.token, name], (t, n) => M.UTF8ToString(M._vr_submit_json(t, n)));
