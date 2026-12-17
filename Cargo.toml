@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["client", "server"]
+# The Cloudflare Worker builds on its own for wasm32-unknown-unknown: see worker/README.md.
+exclude = ["worker"]
 
 [profile.release]
 opt-level = 3

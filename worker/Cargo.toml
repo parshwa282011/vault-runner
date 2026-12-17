@@ -1,0 +1,22 @@
+[package]
+name = "vault-worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Vault Runner on Cloudflare Workers: the game page (static assets) and the leaderboard API"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = "0.9.0"
+getrandom = { version = "0.2", features = ["js"] }
+parshwa-dataforge = "=0.2.0"
+lockspan = "=0.2.0"
+metrikly = "=0.2.0"
+packetra = "=0.2.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

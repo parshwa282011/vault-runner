@@ -19,6 +19,10 @@
   canvas { display: block; width: 100%; height: auto; border-radius: 6px; image-rendering: pixelated; }
   .hud { display: flex; gap: 18px; flex-wrap: wrap; padding: 8px 4px 2px; font-variant-numeric: tabular-nums; }
   .hud b { color: var(--gold); font-weight: 600; }
+  .freeze { display: none; margin-left: auto; font: inherit; font-size: 13px; padding: 2px 10px; border-radius: 999px;
+            border: 1px solid #5d7bb5; background: #1b2540; color: #cfe3ff; cursor: pointer; }
+  .freeze:disabled { opacity: 0.6; cursor: default; }
+  body.debug .freeze { display: inline-block; }
   .overlay { position: absolute; inset: 10px; display: flex; align-items: center; justify-content: center;
              background: rgba(8, 10, 18, .82); border-radius: 6px; text-align: center; }
   .overlay[hidden] { display: none; }
@@ -77,6 +81,7 @@
       <span>Guards <b id="guards">0</b></span>
       <span>Time <b id="time">0</b>s</span>
       <span class="hint" id="seed"></span>
+      <button id="freeze" class="freeze" type="button">Freeze (Z)</button>
     </div>
     <div class="pad" id="pad">
       <span></span><button data-dir="1" aria-label="Up">▲</button><span></span>

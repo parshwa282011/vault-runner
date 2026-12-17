@@ -19,6 +19,10 @@ var Module = {
 const TILE = 24;
 const $ = id => document.getElementById(id);
 const canvas = $("map"), ctx = canvas.getContext("2d");
+// ?debug=true: draws each guard's route and target, and Z stops the guards for 5 s (practice only:
+// debug runs can't be saved to the leaderboard).
+const DEBUG = new URLSearchParams(location.search).get("debug") === "true";
+const FREEZE_MS = 5000;
 let M = null, run = null, view = null, last = 0, submitted = false, online = true;
 
 window.vaultReady = () => {
@@ -110,17 +114,19 @@ async function start() {
 function gameOver(s) {
   $("final").textContent = s.score;
   $("summary").textContent = `Level ${s.level}, ${s.gemsTotal - s.gemsLeft} of ${s.gemsTotal} gems on this floor. Map #${s.seed}.`;
-  $("msg").textContent = online && run ? "" : "Leaderboard offline: this score can't be saved.";
-  $("submit").disabled = !(online && run);
+  const saveable = online && run && !DEBUG;
+  $("msg").textContent = DEBUG ? "Debug run: scores aren't saved to the leaderboard." :
+                         saveable ? "" : "Leaderboard offline: this score can't be saved.";
+  $("submit").disabled = !saveable;
   $("name").value = localStorage.getItem("vault-name") || "";
   $("over").hidden = false;
-  if (online && run) $("name").focus();
+  if (saveable) $("name").focus();
 }
 
 async function submit() {
   const name = $("name").value.trim();
   if (!name) { $("msg").textContent = "Type a name first."; return; }
-  if (submitted) return;
+  if (submitted || DEBUG) return;
   localStorage.setItem("vault-name", name);
   $("submit").disabled = true;
   const body = withStr([run.token, name], (t, n) => M.UTF8ToString(M._vr_submit_json(t, n)));
@@ -144,6 +150,7 @@ addEventListener("keydown", e => {
   const dir = KEYS[e.code];
   if (dir && M) { e.preventDefault(); if (!e.repeat) M._vr_input(dir, 1); }
   if (e.key === "Enter" && !$("start").hidden && M) start();
+  if (DEBUG && e.code === "KeyZ" && !e.repeat) freeze();
 });
 addEventListener("keyup", e => { const dir = KEYS[e.code]; if (dir && M) M._vr_input(dir, 0); });
 // Phones and tablets get on-screen direction buttons (hold to keep moving, tap for one step).
@@ -161,6 +168,13 @@ for (const b of document.querySelectorAll("#pad button")) {
   const release = () => { b.classList.remove("down"); if (M) M._vr_input(dir, 0); };
   for (const up of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(up, release);
   b.addEventListener("contextmenu", e => e.preventDefault()); // no long-press menu
+}
+function freeze() {
+  if (M && $("start").hidden) M._vr_freeze(FREEZE_MS);
+}
+if (DEBUG) {
+  document.body.classList.add("debug");
+  $("freeze").onclick = freeze;
 }
 $("play").onclick = start;
 $("again").onclick = start;
@@ -194,6 +208,11 @@ function frame(now) {
   $("gems").textContent = `${s.gemsTotal - s.gemsLeft}/${s.gemsTotal}`;
   $("guards").textContent = s.guards.length;
   $("time").textContent = s.seconds;
+  if (DEBUG) {
+    const left = M._vr_freeze_left();
+    $("freeze").textContent = left > 0 ? `Frozen ${(left / 1000).toFixed(1)} s` : "Freeze (Z)";
+    $("freeze").disabled = left > 0 || s.status === 2;
+  }
   if (s.status === 2 && $("over").hidden) gameOver(s);
 }
 
@@ -234,6 +253,7 @@ function draw(s, now) {
     ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r, cy); ctx.lineTo(cx, cy + r); ctx.lineTo(cx - r, cy);
     ctx.fill();
   }
+  if (DEBUG) drawGuardRoutes(s);
   // guards
   s.guards.forEach((g, n) => {
     const [vx, vy] = view.guards[n];
@@ -254,6 +274,51 @@ function draw(s, now) {
   ctx.beginPath(); ctx.arc(px, py, TILE * (0.7 + 0.4 * view.flash), 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = "#4fd8e8";
   ctx.beginPath(); ctx.arc(px, py, TILE * 0.36, 0, Math.PI * 2); ctx.fill();
+  if (DEBUG && M._vr_freeze_left() > 0) {
+    ctx.fillStyle = "rgba(120,180,255,0.12)";
+    ctx.fillRect(0, 0, s.w * TILE, s.h * TILE);
+    ctx.fillStyle = "#cfe3ff"; ctx.font = "bold 16px system-ui";
+    ctx.fillText(`FROZEN ${(M._vr_freeze_left() / 1000).toFixed(1)} s`, 10, 22);
+  }
+}
+
+// Debug: every guard's A* route to where it's going. Red = chasing you, amber = patrolling.
+// The next tiles it will step on are filled in, and its target is marked with an X.
+function drawGuardRoutes(s) {
+  const lines = M.UTF8ToString(M._vr_guard_paths()).split("\n").filter(Boolean);
+  const mid = v => v * TILE + TILE / 2;
+  lines.forEach(line => {
+    const [flag, ...spots] = line.split(" ");
+    const route = spots.map(p => p.split(",").map(Number));
+    const chasing = flag === "1", color = chasing ? "255,93,93" : "245,170,66";
+    for (const [x, y] of route.slice(1, 4)) {
+      ctx.fillStyle = `rgba(${color},0.22)`;
+      ctx.fillRect(x * TILE + 2, y * TILE + 2, TILE - 4, TILE - 4);
+    }
+    if (route.length > 1) {
+      ctx.strokeStyle = `rgba(${color},0.75)`;
+      ctx.lineWidth = 2;
+      ctx.setLineDash(chasing ? [] : [5, 4]);
+      ctx.beginPath();
+      route.forEach(([x, y], i) => (i ? ctx.lineTo(mid(x), mid(y)) : ctx.moveTo(mid(x), mid(y))));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const [tx, ty] = route[route.length - 1];
+      ctx.beginPath();
+      ctx.moveTo(mid(tx) - 5, mid(ty) - 5); ctx.lineTo(mid(tx) + 5, mid(ty) + 5);
+      ctx.moveTo(mid(tx) + 5, mid(ty) - 5); ctx.lineTo(mid(tx) - 5, mid(ty) + 5);
+      ctx.stroke();
+    }
+  });
+  // How far guards notice you: 8 steps (Manhattan distance).
+  ctx.strokeStyle = "rgba(255,255,255,0.10)";
+  ctx.lineWidth = 1;
+  for (const g of s.guards) {
+    const cx = mid(g.x), cy = mid(g.y), r = 8 * TILE;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r, cy); ctx.lineTo(cx, cy + r); ctx.lineTo(cx - r, cy); ctx.closePath();
+    ctx.stroke();
+  }
 }
 
 function drawIdle(now) {

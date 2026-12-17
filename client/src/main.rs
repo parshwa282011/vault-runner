@@ -57,6 +57,8 @@ struct Game {
     level_started_ms: f64,
     guard_step_ms: u64,
     next_level: bool,
+    /// Debug freeze (vr_freeze): guards, spawns and the level clock stop until this game time.
+    frozen_until_ms: f64,
     bus: *mut hw::hw_event_bus,
     kinds: Kinds,
     scheduler: *mut hw::hw_scheduler,
@@ -135,7 +137,7 @@ unsafe extern "C" fn guard_task(user_data: *mut c_void, _id: u64, _now: u64) {
 
 unsafe extern "C" fn spawn_task(user_data: *mut c_void, _id: u64, _now: u64) {
     let g = &mut *(user_data as *mut Game);
-    if g.status != PLAYING || g.guards.len() >= 12 {
+    if g.status != PLAYING || g.guards.len() >= 12 || g.frozen() {
         return;
     }
     let spot = g.far_spot(12);
@@ -291,6 +293,10 @@ impl Game {
         }
     }
 
+    fn frozen(&self) -> bool {
+        self.game_ms < self.frozen_until_ms
+    }
+
     fn check_caught(&mut self) {
         if self.status == PLAYING && self.guards.iter().any(|g| g.pos == self.player) {
             self.post(self.kinds.caught, &format!("{},{}", self.player.0, self.player.1));
@@ -333,7 +339,7 @@ fn player_step(g: &mut Game) {
 }
 
 fn guard_step(g: &mut Game) {
-    if g.status != PLAYING || g.next_level {
+    if g.status != PLAYING || g.next_level || g.frozen() {
         return;
     }
     for i in 0..g.guards.len() {
@@ -392,6 +398,7 @@ pub extern "C" fn vr_start(seed: u32, now_ms: f64) {
             level_started_ms: 0.0,
             guard_step_ms: 400,
             next_level: false,
+            frozen_until_ms: 0.0,
             bus: ptr::null_mut(),
             kinds: Kinds::default(),
             scheduler: ptr::null_mut(),
@@ -444,6 +451,9 @@ pub extern "C" fn vr_tick(now_ms: f64) {
         if (*g).status != PLAYING {
             return;
         }
+        if (*g).frozen() {
+            (*g).level_started_ms += dt.min((*g).frozen_until_ms - (*g).game_ms); // the level clock stops too
+        }
         (*g).game_ms += dt;
         let _ = hw::hw_scheduler_tick((*g).scheduler, (*g).game_ms as u64, ptr::null_mut());
         let _ = hw::hw_event_bus_flush((*g).bus, ptr::null_mut());
@@ -490,6 +500,62 @@ pub extern "C" fn vr_state() -> *const i32 {
     }
     g.state = s;
     g.state.as_ptr()
+}
+
+/// Debug: stops guards, reinforcements and the level clock for `ms` of game time; the player can
+/// still move. Returns 1 if it started, 0 if a freeze is already running or the game is over.
+#[no_mangle]
+pub extern "C" fn vr_freeze(ms: f64) -> i32 {
+    let Some(g) = game() else { return 0 };
+    let g = unsafe { &mut *g };
+    if g.status != PLAYING || g.frozen() {
+        return 0;
+    }
+    g.frozen_until_ms = g.game_ms + ms.clamp(0.0, 60_000.0);
+    1
+}
+
+/// Debug: milliseconds of freeze left (0 when guards are moving).
+#[no_mangle]
+pub extern "C" fn vr_freeze_left() -> f64 {
+    game().map_or(0.0, |g| unsafe { ((*g).frozen_until_ms - (*g).game_ms).max(0.0) })
+}
+
+/// Debug: where each guard is heading, one line per guard in vr_state order:
+/// "<chasing 0|1> x,y x,y ..." = the A* route from the guard to its target (the player when
+/// chasing, else its patrol waypoint). A guard with no waypoint yet gets just its own tile.
+#[no_mangle]
+pub extern "C" fn vr_guard_paths() -> *const c_char {
+    let Some(g) = game() else { return out(String::new()) };
+    let g = unsafe { &mut *g };
+    let mut lines = Vec::new();
+    for i in 0..g.guards.len() {
+        let (pos, waypoint) = (g.guards[i].pos, g.guards[i].waypoint);
+        let chasing = manhattan(pos, g.player) <= CHASE_RANGE;
+        let target = if chasing { Some(g.player) } else { waypoint };
+        let mut route = vec![pos];
+        if let Some(to) = target {
+            let mut length = 0usize;
+            let status = unsafe {
+                pg::pg_path_find(
+                    g.grid,
+                    pg::pg_point { x: pos.0, y: pos.1 },
+                    pg::pg_point { x: to.0, y: to.1 },
+                    ptr::null(),
+                    g.path.as_mut_ptr(),
+                    g.path.len(),
+                    &mut length,
+                )
+            };
+            if status == pg::PG_OK {
+                route = g.path[..length].iter().map(|p| (p.x, p.y)).collect();
+            }
+        }
+        let spots: Vec<String> = route.iter().map(|(x, y)| format!("{x},{y}")).collect();
+        lines.push(format!("{} {}", u8::from(chasing), spots.join(" ")));
+    }
+    out(lines.join("
+"))
 }
 
 /// The maze: W*H bytes, 1 = wall.

@@ -5,7 +5,7 @@ fn main() {
     }
     let exported = [
         "_main", "_malloc", "_free", "_vr_start", "_vr_input", "_vr_tick", "_vr_state", "_vr_tiles",
-        "_vr_events", "_vr_submit_json", "_vr_seed_from_url",
+        "_vr_events", "_vr_submit_json", "_vr_seed_from_url", "_vr_freeze", "_vr_freeze_left", "_vr_guard_paths",
     ];
     for arg in [
         format!("-sEXPORTED_FUNCTIONS={}", exported.join(",")),
