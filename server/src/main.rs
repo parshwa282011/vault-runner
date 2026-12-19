@@ -8,6 +8,10 @@
 //!   GET  /api/scores    [{"name": ..., "score": ..., "level": ..., "when": ...}, ...] (top 10)
 //!   POST /api/scores    {"token", "name", "score", "level"} -> {"rank": R, "scores": [...]}
 //!
+//! There are three separate top-10 lists: `?board=normal` (the default), `?board=kindle` and
+//! `?board=3d`, on GET /api/scores and POST /api/start. A run's token is signed for its board, so a
+//! score always lands on the board the run was started for.
+//!
 //! `--mode static` serves only the page, `--mode api` only /api/* (with CORS so a page on another
 //! host can call it), `--mode all` both. Each visitor (by IP; behind Cloudflare the
 //! CF-Connecting-IP header) may save one score per 30 s and make 60 API requests a minute.
@@ -41,7 +45,6 @@ use synqra as sq;
 const TOKEN_LIFETIME_MS: u64 = 3 * 60 * 60 * 1000;
 const MAX_BODY: usize = 8 * 1024;
 const MAX_NAME_CHARS: usize = 16;
-const SCORES_KEY: &str = "GET /api/scores";
 
 fn cs(text: &str) -> CString {
     CString::new(text.replace('\0', "")).expect("no NUL")
@@ -66,7 +69,66 @@ struct Entry {
     when: String,
 }
 
+/// Which top-10 list a run belongs to; each has its own file and score cap.
+#[derive(Clone, Copy, PartialEq)]
+enum Board {
+    Normal,
+    Kindle,
+    ThreeD,
+}
+
+const BOARDS: [Board; 3] = [Board::Normal, Board::Kindle, Board::ThreeD];
+
+impl Board {
+    /// `?board=` from a query string: missing means normal; an unknown name is an error.
+    fn from_query(query: &str) -> Option<Board> {
+        match query_value(query, "board").as_deref() {
+            None | Some("") | Some("normal") => Some(Board::Normal),
+            Some("kindle") => Some(Board::Kindle),
+            Some("3d") => Some(Board::ThreeD),
+            Some(_) => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Board::Normal => "normal",
+            Board::Kindle => "kindle",
+            Board::ThreeD => "3d",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The leaderboard file name without extension (the normal board keeps its original name).
+    fn file_stem(self) -> String {
+        match self {
+            Board::Normal => "leaderboard".into(),
+            other => format!("leaderboard-{}", other.name()),
+        }
+    }
+
+    fn cache_key(self) -> String {
+        format!("GET /api/scores?board={}", self.name())
+    }
+
+    /// Most points a run could score by `level` on this board: gems, kills (25 each), exit bonus
+    /// and speed bonus, level by level.
+    fn max_score(self, level: i64) -> i64 {
+        (1..=level)
+            .map(|l| match self {
+                Board::Normal => (5 + l) * 10 + 25 * 12 + 100 * l + 180,
+                Board::Kindle => (5 + l) * 10 + 100 * l + 180,
+                Board::ThreeD => (5 + l) * 10 + 25 * (1 + l).min(8) + 100 * l + 240,
+            })
+            .sum()
+    }
+}
+
 struct Run {
+    board: Board,
     seed: u32,
     issued_ms: u64,
     used: bool,
@@ -79,7 +141,8 @@ struct Limits {
 }
 
 struct State {
-    scores: Vec<Entry>,
+    /// One top-10 list per board, indexed by `Board::index`.
+    scores: [Vec<Entry>; 3],
     runs: HashMap<String, Run>,
     limits: HashMap<String, Limits>,
     rng: pg::pg_rng,
@@ -145,8 +208,8 @@ impl Server {
         tag
     }
 
-    fn token_tag(&self, run: &str, seed: u32, issued_ms: u64) -> [u8; 32] {
-        self.hmac(format!("{run}|{seed}|{issued_ms}").as_bytes())
+    fn token_tag(&self, run: &str, seed: u32, issued_ms: u64, board: Board) -> [u8; 32] {
+        self.hmac(format!("{run}|{seed}|{issued_ms}|{}", board.name()).as_bytes())
     }
 }
 
@@ -309,10 +372,11 @@ fn field_int(object: *const df::df_json, key: &str) -> Option<i64> {
 }
 
 // --------------------------------------------------------------------------- leaderboard file
-fn load_scores(server: &Server) -> Vec<Entry> {
-    let file = server.data_dir.join("leaderboard.json");
+fn load_scores(server: &Server, board: Board) -> Vec<Entry> {
+    let stem = board.file_stem();
+    let file = server.data_dir.join(format!("{stem}.json"));
     let Ok(data) = std::fs::read(&file) else { return Vec::new() };
-    let tag = std::fs::read(server.data_dir.join("leaderboard.sig")).unwrap_or_default();
+    let tag = std::fs::read(server.data_dir.join(format!("{stem}.sig"))).unwrap_or_default();
     let good = tag.len() == 32 && unsafe { ls::ls_ct_equal(server.hmac(&data).as_ptr().cast(), tag.as_ptr().cast(), 32) };
     if !good {
         server.log(hw::HW_LOG_WARN, "leaderboard signature mismatch: starting a fresh table", &[("file", file.display().to_string())]);
@@ -336,12 +400,13 @@ fn load_scores(server: &Server) -> Vec<Entry> {
     scores
 }
 
-fn save_scores(server: &Server, scores: &[Entry]) {
+fn save_scores(server: &Server, board: Board, scores: &[Entry]) {
+    let stem = board.file_stem();
     let mut data = write_json(2, |w| unsafe { write_scores(w, scores, true) });
     data.push(b'\n');
     let tag = server.hmac(&data);
     let dir = &server.data_dir;
-    if std::fs::write(dir.join("leaderboard.json"), &data).is_err() || std::fs::write(dir.join("leaderboard.sig"), tag).is_err() {
+    if std::fs::write(dir.join(format!("{stem}.json")), &data).is_err() || std::fs::write(dir.join(format!("{stem}.sig")), tag).is_err() {
         server.log(hw::HW_LOG_ERROR, "could not save the leaderboard", &[("dir", dir.display().to_string())]);
     }
 }
@@ -382,11 +447,12 @@ fn error(status: i32, message: &str) -> Response {
     json_response(status, write_json(0, |w| unsafe { write_object(w, &[("error", Json::Str(message))]) }))
 }
 
-fn scores_body(server: &Server) -> Vec<u8> {
+fn scores_body(server: &Server, board: Board) -> Vec<u8> {
     unsafe {
         let mut buffer = vec![0u8; 16 * 1024];
         let mut size = 0usize;
-        let key = SCORES_KEY.as_bytes();
+        let key = board.cache_key();
+        let key = key.as_bytes();
         let hit = server.locked(|_| {
             hw::hw_cache_get(server.cache, key.as_ptr().cast(), key.len(), buffer.as_mut_ptr().cast(), buffer.len(), &mut size) == hw::HW_OK
         });
@@ -394,29 +460,25 @@ fn scores_body(server: &Server) -> Vec<u8> {
             buffer.truncate(size);
             return buffer;
         }
-        let body = server.locked(|state| write_json(0, |w| write_scores(w, &state.scores, false)));
+        let body = server.locked(|state| write_json(0, |w| write_scores(w, &state.scores[board.index()], false)));
         server.locked(|_| hw::hw_cache_put(server.cache, key.as_ptr().cast(), key.len(), body.as_ptr().cast(), body.len(), 0));
         body
     }
 }
 
 fn start_run(server: &Server, query: &str) -> Response {
+    let Some(board) = Board::from_query(query) else { return error(400, "unknown board") };
     let wanted = query_value(query, "seed").and_then(|s| s.parse::<u32>().ok()).filter(|s| (1..=999_999).contains(s));
     let run = run_id();
     let issued_ms = now_ms();
     let seed = server.locked(|state| {
         let seed = wanted.unwrap_or_else(|| unsafe { pg::pg_rng_range(&mut state.rng, 1, 999_999) } as u32);
-        state.runs.insert(run.clone(), Run { seed, issued_ms, used: false });
+        state.runs.insert(run.clone(), Run { board, seed, issued_ms, used: false });
         seed
     });
-    let token = format!("{run}.{}", hex(&server.token_tag(&run, seed, issued_ms)));
-    server.log(hw::HW_LOG_INFO, "run started", &[("run", run), ("seed", seed.to_string())]);
+    let token = format!("{run}.{}", hex(&server.token_tag(&run, seed, issued_ms, board)));
+    server.log(hw::HW_LOG_INFO, "run started", &[("run", run), ("seed", seed.to_string()), ("board", board.name().into())]);
     json_response(200, write_json(0, |w| unsafe { write_object(w, &[("token", Json::Str(&token)), ("seed", Json::Int(seed.into()))]) }))
-}
-
-/// Most points a run could score by `level` (gems, exit bonus and speed bonus per level).
-fn max_score(level: i64) -> i64 {
-    (1..=level).map(|l| (5 + l) * 10 + 100 * l + 180).sum()
 }
 
 fn submit_score(server: &Server, body: &[u8]) -> Response {
@@ -429,13 +491,13 @@ fn submit_score(server: &Server, body: &[u8]) -> Response {
     };
     let Some(name) = clean_name(&raw_name) else { return error(400, "name must be 1 to 16 characters") };
     let Some((run, tag_hex)) = token.split_once('.') else { return error(400, "bad token") };
-    if !(1..=99).contains(&level) || score < 0 || score > max_score(level) {
+    if !(1..=99).contains(&level) || score < 0 {
         return error(400, "score is not possible");
     }
     let now = now_ms();
     let checked = server.locked(|state| {
         let Some(r) = state.runs.get_mut(run) else { return Err("unknown or expired token") };
-        let tag = hex(&server.token_tag(run, r.seed, r.issued_ms));
+        let tag = hex(&server.token_tag(run, r.seed, r.issued_ms, r.board));
         let same = tag.len() == tag_hex.len() && unsafe { ls::ls_ct_equal(tag.as_ptr().cast(), tag_hex.as_ptr().cast(), tag.len()) };
         if !same {
             return Err("bad token");
@@ -443,28 +505,32 @@ fn submit_score(server: &Server, body: &[u8]) -> Response {
         if r.used {
             return Err("this run was already submitted");
         }
+        if score > r.board.max_score(level) {
+            return Err("score is not possible");
+        }
         if now.saturating_sub(r.issued_ms) < (level as u64) * 5_000 {
             return Err("that was too fast");
         }
         r.used = true;
+        let board = r.board;
         let entry = Entry { name: name.clone(), score, level, seed: r.seed.into(), when: now_rfc3339() };
-        state.scores.push(entry);
-        state.scores.sort_by_key(|e| -e.score); // stable: earlier scores win ties
-        state.scores.truncate(10);
-        let rank = state.scores.iter().position(|e| e.name == name && e.score == score && e.level == level).map_or(0, |i| i + 1);
-        save_scores(server, &state.scores);
-        Ok(rank)
+        let scores = &mut state.scores[board.index()];
+        scores.push(entry);
+        scores.sort_by_key(|e| -e.score); // stable: earlier scores win ties
+        scores.truncate(10);
+        let rank = scores.iter().position(|e| e.name == name && e.score == score && e.level == level).map_or(0, |i| i + 1);
+        save_scores(server, board, scores);
+        Ok((rank, board, scores.clone()))
     });
-    let rank = match checked {
-        Ok(rank) => rank,
+    let (rank, board, scores) = match checked {
+        Ok(found) => found,
         Err(message) => return error(400, message),
     };
-    let payload = cs(&format!("{name} {score}"));
+    let payload = cs(&format!("{} {name} {score}", board.name()));
     unsafe {
         let bytes = payload.as_bytes_with_nul();
         let _ = hw::hw_event_bus_dispatch(server.bus, server.score_event, bytes.as_ptr().cast(), bytes.len(), ptr::null_mut());
     }
-    let scores = server.locked(|state| state.scores.clone());
     json_response(
         200,
         write_json(0, |w| unsafe {
@@ -490,10 +556,17 @@ fn query_value(query: &str, key: &str) -> Option<String> {
     }
 }
 
-fn static_file(server: &Server, path: &str) -> Response {
-    let relative = if path == "/" { "index.html" } else { path.trim_start_matches('/') };
+fn static_file(server: &Server, path: &str, query: &str) -> Response {
+    // A folder path ("/kindle/") serves that folder's index.html.
+    let folder_index = format!("{}index.html", path.trim_start_matches('/'));
+    let relative = if path.ends_with('/') { folder_index.as_str() } else { path.trim_start_matches('/') };
     if relative.split('/').any(|part| part.is_empty() || part.starts_with('.')) {
         return error(404, "not found");
+    }
+    if server.static_dir.join(relative).is_dir() {
+        // "/kindle" -> "/kindle/" so the page's relative links resolve inside the folder.
+        let to = if query.is_empty() { format!("{path}/") } else { format!("{path}/?{query}") };
+        return Response { status: 308, content_type: "text/plain; charset=utf-8", body: Vec::new(), extra: format!("Location: {to}\r\n") };
     }
     let content_type = match relative.rsplit('.').next() {
         Some("html") => "text/html; charset=utf-8",
@@ -532,7 +605,10 @@ fn route(server: &Server, ip: &str, method: &str, target: &str, body: &[u8]) -> 
             return r;
         }
         return match (method, path) {
-            ("GET", "/api/scores") => json_response(200, scores_body(server)),
+            ("GET", "/api/scores") => match Board::from_query(query) {
+                Some(board) => json_response(200, scores_body(server, board)),
+                None => error(400, "unknown board"),
+            },
             ("POST", "/api/scores") => submit_score(server, body),
             ("POST", "/api/start") => start_run(server, query),
             _ => error(405, "method not allowed"),
@@ -540,7 +616,7 @@ fn route(server: &Server, ip: &str, method: &str, target: &str, body: &[u8]) -> 
     }
     match (mode, method) {
         (Mode::Api, _) => error(404, "not found"),
-        (_, "GET" | "HEAD") => static_file(server, path),
+        (_, "GET" | "HEAD") => static_file(server, path, query),
         _ => error(405, "method not allowed"),
     }
 }
@@ -654,8 +730,11 @@ unsafe extern "C" fn connection_task(arg: *mut c_void) {
 unsafe extern "C" fn on_score(user_data: *mut c_void, event: *const hw::hw_event) -> hw::hw_event_action {
     let server = &*(user_data as *const Server);
     let text = CStr::from_ptr((*event).payload.cast()).to_string_lossy().into_owned();
-    let key = SCORES_KEY.as_bytes();
-    server.locked(|_| hw::hw_cache_invalidate(server.cache, key.as_ptr().cast(), key.len())); // next GET rebuilds it
+    for board in BOARDS {
+        // the next GET of each board rebuilds its body
+        let key = board.cache_key();
+        server.locked(|_| hw::hw_cache_invalidate(server.cache, key.as_ptr().cast(), key.len()));
+    }
     server.log(hw::HW_LOG_INFO, "new score", &[("entry", text)]);
     hw::HW_EVENT_CONTINUE
 }
@@ -826,7 +905,7 @@ fn main() {
         pg::pg_rng_seed(&mut rng, now_ms());
         let mut server = Box::new(Server {
             lock,
-            state: UnsafeCell::new(State { scores: Vec::new(), runs: HashMap::new(), limits: HashMap::new(), rng }),
+            state: UnsafeCell::new(State { scores: [Vec::new(), Vec::new(), Vec::new()], runs: HashMap::new(), limits: HashMap::new(), rng }),
             requests: Box::default(),
             log,
             cache,
@@ -839,8 +918,10 @@ fn main() {
         });
         let score_name = cs("score");
         let _ = hw::hw_event_bus_register_type(bus, score_name.as_ptr(), &mut server.score_event);
-        let scores = load_scores(&server);
-        server.locked(|state| state.scores = scores);
+        for board in BOARDS {
+            let scores = load_scores(&server, board);
+            server.locked(|state| state.scores[board.index()] = scores);
+        }
         let server: &'static Server = Box::leak(server);
         let me = (server as *const Server).cast_mut().cast();
         let _ = hw::hw_event_bus_subscribe(bus, server.score_event, 0, Some(on_score), me, ptr::null_mut());
@@ -870,7 +951,7 @@ fn main() {
             &[
                 ("url", format!("http://{}:{}/", options.host, options.port)),
                 ("mode", options_mode_name(server.policy.mode).into()),
-                ("scores", server.locked(|s| s.scores.len()).to_string()),
+                ("scores", server.locked(|s| s.scores.iter().map(Vec::len).sum::<usize>()).to_string()),
             ],
         );
         if !static_ok {

@@ -13,6 +13,11 @@ You need Rust, `brew install emscripten`, and the `wasm32-unknown-emscripten` ta
 Share a map with `http://127.0.0.1:8080/?seed=1234`. Without the server, opening `static/index.html`
 through any web server still plays, but scores can't be saved.
 
+Click or tap a guard in a straight, clear line to shoot it with a gun you picked up (2 shots each,
++25 points). `/kindle/` is a turn-based edition for e-readers, and `/3d/` is a first-person horror
+version (Three.js, vendored in `static/3d/vendor/`) that uses the same wasm module for its maze and
+guard paths; it works with keyboard and mouse, touch, and Xbox or PlayStation controllers.
+
 ## How it plays
 
 - Arrow keys or WASD. Hold a key to keep moving: one tile every 130 ms. A quick tap moves one tile.
@@ -35,8 +40,8 @@ through any web server still plays, but scores can't be saved.
 
 | Request | Answer |
 |---|---|
-| `POST /api/start[?seed=N]` | `{"token": "...", "seed": N}`: a signed token for this run |
-| `GET /api/scores` | the top 10: `[{"name", "score", "level", "when"}]` |
+| `POST /api/start[?seed=N][&board=B]` | `{"token": "...", "seed": N}`: a signed token for this run |
+| `GET /api/scores[?board=B]` | the top 10: `[{"name", "score", "level", "when"}]` |
 | `POST /api/scores` with `{"token", "name", "score", "level"}` | `{"rank": R, "scores": [...]}`, where rank 0 means not in the top 10 |
 
 The server rejects a score if its token is forged, expired (3 hours) or already used. It also
@@ -44,8 +49,12 @@ rejects scores above what the level allows, runs shorter than 5 seconds per leve
 aren't 1 to 16 characters. Scores are checked for plausibility, not replayed, so a determined
 cheater could still post a believable fake score.
 
+There are three leaderboards: `board=normal` (the default), `board=kindle` and `board=3d`. The board
+is signed into the run token, so a token from one board can't post to another, and each board has
+its own score cap. Any other board name gets a 400.
+
 Data goes in `data/` (change it with `--data`): `leaderboard.json` and `leaderboard.sig`, which hold
-the board and its HMAC, plus `server.key` and `server.log`. If the board is edited by hand, the
+the normal board and its HMAC (`leaderboard-kindle.*` and `leaderboard-3d.*` for the others), plus `server.key` and `server.log`. If the board is edited by hand, the
 server notices and starts a fresh one. Options: `--host`, `--port`, `--static`, `--data`, `--threads`, or the
 same keys under `[server]` in `server.ini`, or `VAULT_SERVER_PORT=9000` and similar.
 

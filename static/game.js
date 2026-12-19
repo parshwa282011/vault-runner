@@ -4,7 +4,7 @@
 // vr_state() layout (int32): 0 width, 1 height, 2 status (1 playing, 2 over), 3 level, 4 score,
 // 5 gems left, 6 gems total, 7-8 player x/y, 9-10 exit x/y, 11 exit open, 12 guard count,
 // 13 gem count, 14 guard step ms, 15 player step ms, 16 seed, 17 seconds in level,
-// then guards (x, y, chasing) and gems (x, y).
+// then guards (x, y, chasing), gems (x, y), then ammo, gun count, kills, and guns (x, y).
 
 // Emscripten's loader (vault-client.js) reads the global Module; everything else stays private.
 var Module = {
@@ -16,13 +16,13 @@ var Module = {
 (() => {
 "use strict";
 
-const TILE = 24;
+const TILE = 24, W = 37, H = 21; // map size in tiles (matches the wasm module)
 const $ = id => document.getElementById(id);
 const canvas = $("map"), ctx = canvas.getContext("2d");
 // ?debug=true: draws each guard's route and target, and Z stops the guards for 5 s.
 const DEBUG = new URLSearchParams(location.search).get("debug") === "true";
 const FREEZE_MS = 5000;
-let M = null, run = null, view = null, last = 0, submitted = false, online = true;
+let M = null, run = null, view = null, last = 0, submitted = false, online = true, shot = null;
 
 window.vaultReady = () => {
   M = Module;
@@ -51,6 +51,10 @@ function readState() {
   let i = p + 18;
   for (let g = 0; g < h[p + 12]; g++, i += 3) s.guards.push({ x: h[i], y: h[i + 1], chasing: h[i + 2] });
   for (let g = 0; g < h[p + 13]; g++, i += 2) s.gems.push([h[i], h[i + 1]]);
+  s.ammo = h[i]; s.kills = h[i + 2]; s.guns = [];
+  const guns = h[i + 1];
+  i += 3;
+  for (let g = 0; g < guns; g++, i += 2) s.guns.push([h[i], h[i + 1]]);
   const t = M._vr_tiles();
   s.tiles = M.HEAPU8.slice(t, t + s.w * s.h);
   return s;
@@ -69,7 +73,7 @@ async function api(path, body) {
 
 async function loadBoard(highlight) {
   try {
-    showBoard(await api("/api/scores"), highlight);
+    showBoard(await api("/api/scores?board=normal"), highlight);
   } catch {
     online = false;
     $("board").innerHTML = '<li class="empty" style="display:block">Leaderboard offline: start vault-server to save scores.</li>';
@@ -96,7 +100,7 @@ async function start() {
   const wanted = withStr([location.href], url => M._vr_seed_from_url(url));
   run = null;
   try {
-    run = await api("/api/start" + (wanted ? `?seed=${wanted}` : ""), "");
+    run = await api("/api/start?board=normal" + (wanted ? `&seed=${wanted}` : ""), "");
   } catch {
     online = false;
   }
@@ -174,6 +178,27 @@ if (DEBUG) {
   document.body.classList.add("debug");
   $("freeze").onclick = freeze;
 }
+// Click or tap a guard to shoot it (needs ammo, a straight row or column and no wall between).
+canvas.addEventListener("pointerdown", e => {
+  if (!M || !$("start").hidden || !$("over").hidden) return;
+  const r = canvas.getBoundingClientRect();
+  const tx = Math.floor((e.clientX - r.left) / r.width * W), ty = Math.floor((e.clientY - r.top) / r.height * H);
+  const s = readState();
+  // forgive a tap on the tile next to a guard (fingers are wide)
+  const near = s.guards.find(g => g.x === tx && g.y === ty) ||
+               s.guards.find(g => Math.abs(g.x - tx) + Math.abs(g.y - ty) === 1 && (g.x === s.player[0] || g.y === s.player[1]));
+  if (!near) return;
+  e.preventDefault();
+  const idx = s.guards.indexOf(near);
+  if (M._vr_shoot(near.x, near.y)) {
+    if (view) view.guards.splice(idx, 1); // the guard is gone: drop its drawn position too
+    const c = v => v * TILE + TILE / 2;
+    shot = { at: performance.now(), from: [c(view.player[0]), c(view.player[1])], to: [c(near.x), c(near.y)] };
+  } else {
+    $("ammo").parentElement.classList.add("nope");
+    setTimeout(() => $("ammo").parentElement.classList.remove("nope"), 300);
+  }
+});
 $("play").onclick = start;
 $("again").onclick = start;
 $("submit").onclick = submit;
@@ -195,6 +220,7 @@ function frame(now) {
   if (!view || view.level !== s.level) {
     view = { level: s.level, player: [...s.player], guards: s.guards.map(g => [g.x, g.y]), flash: 0 };
   }
+  if (view.guards.length > s.guards.length) view.guards.length = s.guards.length;
   while (view.guards.length < s.guards.length) view.guards.push([s.guards[view.guards.length].x, s.guards[view.guards.length].y]);
   view.player = view.player.map((v, i) => smooth(v, s.player[i], dt, 1000 / s.playerMs * 2.2));
   view.guards = view.guards.map((g, n) => g.map((v, i) => smooth(v, i ? s.guards[n].y : s.guards[n].x, dt, 1000 / s.guardMs * 2.2)));
@@ -205,6 +231,7 @@ function frame(now) {
   $("score").textContent = s.score;
   $("gems").textContent = `${s.gemsTotal - s.gemsLeft}/${s.gemsTotal}`;
   $("guards").textContent = s.guards.length;
+  $("ammo").textContent = s.ammo;
   $("time").textContent = s.seconds;
   if (DEBUG) {
     const left = M._vr_freeze_left();
@@ -216,8 +243,8 @@ function frame(now) {
 
 function resize() {
   const ratio = window.devicePixelRatio || 1;
-  canvas.width = 31 * TILE * ratio;
-  canvas.height = 17 * TILE * ratio;
+  canvas.width = W * TILE * ratio;
+  canvas.height = H * TILE * ratio;
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
 }
 
@@ -251,6 +278,17 @@ function draw(s, now) {
     ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r, cy); ctx.lineTo(cx, cy + r); ctx.lineTo(cx - r, cy);
     ctx.fill();
   }
+  // guns: a small pistol shape you can pick up (2 shots each)
+  for (const [gx, gy] of s.guns) {
+    const x = gx * TILE, y = gy * TILE, bob = Math.sin(now / 300 + gx) * 1.5;
+    ctx.fillStyle = "rgba(79,216,232,0.15)";
+    ctx.beginPath(); ctx.arc(x + TILE / 2, y + TILE / 2, TILE * 0.45, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#c9d2e8";
+    ctx.fillRect(x + 5, y + 8 + bob, 14, 5);   // barrel
+    ctx.fillRect(x + 6, y + 12 + bob, 5, 7);   // grip
+    ctx.fillStyle = "#4fd8e8";
+    ctx.fillRect(x + 17, y + 9 + bob, 2, 3);   // muzzle
+  }
   if (DEBUG) drawGuardRoutes(s);
   // guards
   s.guards.forEach((g, n) => {
@@ -268,6 +306,14 @@ function draw(s, now) {
   });
   // player
   const px = view.player[0] * TILE + TILE / 2, py = view.player[1] * TILE + TILE / 2;
+  if (shot && now - shot.at < 220) { // tracer from the player to the guard that was hit
+    const k = 1 - (now - shot.at) / 220;
+    ctx.strokeStyle = `rgba(255,240,180,${k})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(shot.from[0], shot.from[1]); ctx.lineTo(shot.to[0], shot.to[1]); ctx.stroke();
+    ctx.fillStyle = `rgba(255,93,93,${k * 0.6})`;
+    ctx.beginPath(); ctx.arc(shot.to[0], shot.to[1], TILE * (0.6 + (1 - k)), 0, Math.PI * 2); ctx.fill();
+  }
   ctx.fillStyle = view.flash > 0 ? `rgba(245,197,66,${0.35 * view.flash})` : "rgba(79,216,232,0.15)";
   ctx.beginPath(); ctx.arc(px, py, TILE * (0.7 + 0.4 * view.flash), 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = "#4fd8e8";
@@ -321,7 +367,7 @@ function drawGuardRoutes(s) {
 
 function drawIdle(now) {
   ctx.fillStyle = "#0e1220";
-  ctx.fillRect(0, 0, 31 * TILE, 17 * TILE);
+  ctx.fillRect(0, 0, W * TILE, H * TILE);
   ctx.strokeStyle = "rgba(245,197,66,0.08)";
   for (let i = 0; i < 12; i++) {
     ctx.beginPath(); ctx.arc(372, 204, ((now / 40 + i * 40) % 480), 0, Math.PI * 2); ctx.stroke();

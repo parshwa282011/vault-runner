@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vault Runner for Kindle</title>
+<!-- E-ink edition: plain JavaScript (no WebAssembly), black and white, turn-based so the screen only
+     changes when you move. Uses the same leaderboard as the main game. -->
+<style>
+  body { margin: 0; background: #fff; color: #000; font: 18px/1.4 Georgia, serif; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 10px; }
+  h1 { margin: 0 0 4px; font-size: 26px; }
+  .note { font-size: 15px; margin: 0 0 8px; }
+  canvas { display: block; margin: 0 auto; border: 2px solid #000; }
+  .hud { margin: 8px 0; font-size: 18px; text-align: center; }
+  .hud b { font-size: 20px; }
+  .pad { margin: 6px auto 10px; border-collapse: separate; border-spacing: 8px; }
+  .pad td { padding: 0; }
+  .pad button { width: 96px; height: 72px; font-size: 30px; background: #fff; color: #000;
+                border: 3px solid #000; border-radius: 10px; }
+  .pad button.wait { font-size: 18px; }
+  .panel { border: 2px solid #000; border-radius: 10px; padding: 12px 16px; margin: 10px 0; }
+  .panel h2 { margin: 0 0 8px; font-size: 22px; }
+  .big { font-size: 20px; padding: 10px 22px; background: #000; color: #fff; border: 2px solid #000; border-radius: 10px; }
+  .plain { font-size: 18px; padding: 8px 16px; background: #fff; color: #000; border: 2px solid #000; border-radius: 10px; }
+  input { font-size: 20px; padding: 8px; border: 2px solid #000; width: 220px; }
+  ol { margin: 4px 0 0; padding-left: 28px; }
+  li { margin: 2px 0; }
+  .hidden { display: none; }
+  a { color: #000; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Vault Runner</h1>
+  <p class="note">Kindle edition. Each tap moves you one tile, then the guards take their turn.
+    Grab every gem (&#9671;), then reach the door. Guards (&#9632;) chase you when you are within 8 tiles.
+    <a href="../?full=1">Full version</a></p>
+
+  <div id="start" class="panel">
+    <h2>Ready?</h2>
+    <p>Tap the arrows under the map, tap the map next to your runner, or use the arrow keys.
+      &ldquo;Wait&rdquo; lets the guards move without you.</p>
+    <button id="play" class="big">Play</button>
+  </div>
+
+  <canvas id="map" width="620" height="340"></canvas>
+  <div class="hud">Level <b id="level">1</b> &nbsp; Score <b id="score">0</b> &nbsp; Gems <b id="gems">0/0</b>
+    &nbsp; Guards <b id="guards">0</b> &nbsp; <span id="status"></span></div>
+
+  <table class="pad" id="pad">
+    <tr><td></td><td><button data-dir="1">&#9650;</button></td><td></td></tr>
+    <tr><td><button data-dir="3">&#9664;</button></td><td><button data-dir="0" class="wait">Wait</button></td>
+        <td><button data-dir="4">&#9654;</button></td></tr>
+    <tr><td></td><td><button data-dir="2">&#9660;</button></td><td></td></tr>
+  </table>
+
+  <div id="over" class="panel hidden">
+    <h2>Caught! Score <span id="final">0</span></h2>
+    <p id="summary"></p>
+    <p><input id="name" maxlength="16" placeholder="Your name"> <button id="save" class="big">Save score</button></p>
+    <p id="msg"></p>
+    <button id="again" class="plain">Play again</button>
+  </div>
+
+  <div class="panel">
+    <h2>Kindle top 10</h2>
+    <ol id="board"><li>Loading&hellip;</li></ol>
+  </div>
+</div>
+<script src="../config.js"></script>
+<script src="kindle.js"></script>
+</body>
+</html>

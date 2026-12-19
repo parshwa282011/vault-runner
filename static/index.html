@@ -19,6 +19,9 @@
   canvas { display: block; width: 100%; height: auto; border-radius: 6px; image-rendering: pixelated; }
   .hud { display: flex; gap: 18px; flex-wrap: wrap; padding: 8px 4px 2px; font-variant-numeric: tabular-nums; }
   .hud b { color: var(--gold); font-weight: 600; }
+  .hud .nope b { color: var(--red); }
+  .kindle-link { margin-left: auto; color: var(--dim); }
+  .kindle-link a { color: var(--cyan); }
   .freeze { display: none; margin-left: auto; font: inherit; font-size: 13px; padding: 2px 10px; border-radius: 999px;
             border: 1px solid #5d7bb5; background: #1b2540; color: #cfe3ff; cursor: pointer; }
   .freeze:disabled { opacity: 0.6; cursor: default; }
@@ -69,16 +72,23 @@
 <main>
   <header>
     <h1>Vault <span>Runner</span></h1>
-    <div class="hint"><span class="keys-hint">Arrow keys or WASD to move.</span><span class="touch-hint">Use the arrow buttons under the map to move.</span> Grab every <span style="color:var(--gold)">gem</span>, then reach the open door. Guards chase you when you get close.</div>
+    <div class="hint"><span class="keys-hint">Arrow keys or WASD to move.</span><span class="touch-hint">Use the arrow buttons under the map to move.</span> Grab every <span style="color:var(--gold)">gem</span>, then reach the open door. Guards chase you when you get close. Pick up <span style="color:var(--cyan)">guns</span> (2 shots each), then click or tap a guard in a straight line to shoot it.</div>
+    <span class="hint kindle-link"><a href="3d/">Play the 3D horror version</a> · <a href="kindle/">Kindle edition</a></span>
   </header>
+  <script>
+    // Kindle e-readers can't run the WebAssembly game: send them to the e-ink edition
+    // (Fire tablets, whose browser is Silk, can run the full game).
+    if (/Kindle/.test(navigator.userAgent) && !/Silk/.test(navigator.userAgent) && !/[?&]full=1/.test(location.search)) location.replace("kindle/" + location.search);
+  </script>
 
   <section class="stage">
-    <canvas id="map" width="744" height="408"></canvas>
+    <canvas id="map" width="888" height="504"></canvas>
     <div class="hud">
       <span>Level <b id="level">1</b></span>
       <span>Score <b id="score">0</b></span>
       <span>Gems <b id="gems">0</b></span>
       <span>Guards <b id="guards">0</b></span>
+      <span title="Pick up guns on the map; click or tap a guard in a straight line to shoot">Ammo <b id="ammo">0</b></span>
       <span>Time <b id="time">0</b>s</span>
       <span class="hint" id="seed"></span>
       <button id="freeze" class="freeze" type="button">Freeze (Z)</button>
@@ -121,6 +131,7 @@
       <div><span class="dot" style="background:var(--red)"></span>Guard (brighter when chasing)</div>
       <div><span class="dot" style="background:var(--gold)"></span>Gem, 10 points</div>
       <div><span class="dot" style="background:var(--green)"></span>Exit: 100 × level + speed bonus</div>
+      <div><span class="dot" style="background:#c9d2e8"></span>Gun: 2 shots, 25 points per guard</div>
     </div>
   </aside>
 </main>

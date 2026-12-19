@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Vault Runner 3D</title>
+<style>
+  :root { --red: #ff3b3b; --gold: #f5c542; --cyan: #4fd8e8; --green: #5fe08a; --dim: #9aa1b5; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #e8e8ee; overflow: hidden;
+               font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; touch-action: none;
+               -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  canvas#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .hud { position: fixed; inset: 0; pointer-events: none; }
+  .stats { position: absolute; left: 16px; top: 12px; text-shadow: 0 1px 3px #000; font-variant-numeric: tabular-nums; }
+  .stats b { color: var(--gold); font-weight: 600; }
+  .stats div { margin-bottom: 2px; }
+  .msg { position: absolute; left: 50%; top: 22%; transform: translateX(-50%); font-size: 22px; letter-spacing: 1px;
+         text-shadow: 0 0 12px #000; opacity: 0; transition: opacity .4s; white-space: nowrap; }
+  .msg.show { opacity: 1; }
+  .cross { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%;
+           border: 2px solid rgba(255,255,255,.55); }
+  .cross::after { content: ""; position: absolute; left: 6px; top: 6px; width: 2px; height: 2px; border-radius: 50%; background: #fff; }
+  .cross.hit { border-color: var(--red); }
+  .ammo { position: absolute; right: 18px; bottom: 18px; text-align: right; text-shadow: 0 1px 3px #000; }
+  .pips { display: flex; gap: 8px; justify-content: flex-end; margin-bottom: 6px; }
+  .pip { width: 14px; height: 34px; border-radius: 4px; border: 2px solid #c9b27a; background: linear-gradient(#ffe7a8, #b98b2c); }
+  .pip.empty { background: transparent; border-color: #555; }
+  .reload { width: 120px; height: 5px; background: #222; border-radius: 3px; overflow: hidden; margin-left: auto; }
+  .reload i { display: block; height: 100%; width: 0; background: var(--gold); }
+  .stamina { position: absolute; left: 16px; bottom: 18px; width: 160px; height: 6px; background: #222; border-radius: 3px; overflow: hidden; }
+  .stamina i { display: block; height: 100%; width: 100%; background: #9ad; }
+  #minimap { position: absolute; right: 14px; top: 12px; width: 190px; height: 190px; border-radius: 10px;
+             background: rgba(0,0,0,.55); border: 1px solid #333; }
+  #minimap.big { width: min(80vw, 80vh); height: min(80vw, 80vh); right: 50%; top: 50%; transform: translate(50%, -50%); }
+  .marker { position: absolute; left: 0; top: 0; transform: translate(-50%, -50%); font-size: 11px; text-align: center;
+            text-shadow: 0 1px 2px #000; white-space: nowrap; will-change: transform; }
+  .marker i { display: block; margin: 0 auto 2px; width: 10px; height: 10px; transform: rotate(45deg); border: 2px solid currentColor; }
+  .marker.gem { color: var(--gold); }
+  .marker.guard { color: var(--red); }
+  .marker.guard i { border-radius: 50%; transform: none; }
+  .marker.exit { color: var(--green); }
+  .marker.edge i { background: currentColor; }
+  .vignette { position: fixed; inset: 0; pointer-events: none;
+              background: radial-gradient(ellipse at center, transparent 45%, rgba(0,0,0,.75) 100%); }
+  .scare { position: fixed; inset: 0; pointer-events: none; background: #3a0000; opacity: 0; }
+  .overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.72);
+             padding: 20px; overflow: auto; }
+  .overlay[hidden] { display: none; }
+  .card { width: min(640px, 100%); background: #0d0d12; border: 1px solid #2a2a33; border-radius: 14px; padding: 22px 26px; }
+  .card h1 { margin: 0 0 4px; font-size: 30px; letter-spacing: 1px; }
+  .card h1 span { color: var(--red); }
+  .card h2 { margin: 0 0 8px; }
+  .card p { color: #c8c8d2; margin: 8px 0; }
+  .card .keys { color: var(--dim); font-size: 13px; display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; margin: 10px 0; }
+  .card .keys b { color: #ddd; font-weight: 600; }
+  button.big { font: inherit; font-size: 18px; font-weight: 600; padding: 10px 26px; border-radius: 999px; border: 0;
+               background: var(--red); color: #fff; cursor: pointer; }
+  button.big:disabled { opacity: .5; cursor: default; }
+  button.plain { font: inherit; padding: 8px 18px; border-radius: 999px; border: 1px solid #444; background: transparent; color: #ddd; cursor: pointer; }
+  input { font: inherit; font-size: 16px; padding: 8px 10px; border-radius: 8px; border: 1px solid #444; background: #111; color: #eee; width: 200px; }
+  ol.board { margin: 6px 0 0; padding-left: 24px; color: #ccc; }
+  ol.board li { margin: 2px 0; }
+  ol.board .me { color: var(--gold); font-weight: 600; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+  a { color: var(--cyan); }
+  .small { font-size: 13px; color: var(--dim); }
+  /* touch controls */
+  .touch { display: none; }
+  body.touchui .touch { display: block; }
+  #stick { position: fixed; left: 0; bottom: 0; width: 45vw; height: 60vh; }
+  #stickBase { position: absolute; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%;
+               border: 2px solid rgba(255,255,255,.25); background: rgba(255,255,255,.05); display: none; }
+  #stickKnob { position: absolute; width: 56px; height: 56px; margin: -28px 0 0 -28px; border-radius: 50%; background: rgba(255,255,255,.3); display: none; }
+  #look { position: fixed; right: 0; top: 0; width: 55vw; height: 100vh; }
+  .tbtn { position: fixed; border-radius: 50%; border: 2px solid rgba(255,255,255,.35); background: rgba(255,255,255,.08);
+          color: #fff; font: 600 14px system-ui; display: flex; align-items: center; justify-content: center; }
+  .tbtn.down { background: rgba(255,80,80,.35); }
+  #fireBtn { right: 26px; bottom: 90px; width: 86px; height: 86px; }
+  #sprintBtn { right: 126px; bottom: 30px; width: 64px; height: 64px; }
+  #mapBtn { right: 136px; bottom: 120px; width: 54px; height: 54px; font-size: 12px; }
+  #pauseBtn { left: 50%; top: 10px; transform: translateX(-50%); width: 44px; height: 44px; font-size: 16px; }
+  body.touchui .ammo { bottom: 190px; }
+  body.touchui #minimap:not(.big) { width: 130px; height: 130px; }
+  .portrait { display: none; }
+  @media (orientation: portrait) { body.touchui .portrait { display: block; } }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div class="vignette"></div>
+<div class="scare" id="scare"></div>
+
+<div class="hud" id="hud" hidden>
+  <div class="stats">
+    <div>Level <b id="level">1</b></div>
+    <div>Score <b id="score">0</b></div>
+    <div>Gems <b id="gems">0/0</b></div>
+    <div>Time <b id="time">0</b>s</div>
+  </div>
+  <div class="msg" id="msg"></div>
+  <div class="cross"></div>
+  <div id="markers"></div>
+  <canvas id="minimap" width="380" height="380"></canvas>
+  <div class="ammo"><div class="pips" id="pips"></div><div class="reload"><i id="reload"></i></div><div class="small" id="ammoText"></div></div>
+  <div class="stamina"><i id="stamina"></i></div>
+</div>
+
+<div class="touch" id="touch" hidden>
+  <div id="stick"><div id="stickBase"></div><div id="stickKnob"></div></div>
+  <div id="look"></div>
+  <div class="tbtn" id="fireBtn">FIRE</div>
+  <div class="tbtn" id="sprintBtn">RUN</div>
+  <div class="tbtn" id="mapBtn">MAP</div>
+  <div class="tbtn" id="pauseBtn">II</div>
+</div>
+
+<div class="overlay" id="title">
+  <div class="card">
+    <h1>VAULT RUNNER <span>3D</span></h1>
+    <p>The vault is dark and something walks its halls. Find every gem by the glow of your flashlight,
+      then reach the exit lift. You carry a pistol with <b>3 rounds</b>; it reloads one round every 10 seconds.
+      Shooting a guard is worth 25 points.</p>
+    <div class="keys">
+      <b>Keyboard</b><span>WASD move, mouse look, click to shoot, Shift to run, M for the map, Esc to pause</span>
+      <b>Controller</b><span>Left stick move, right stick look, RT / R2 shoot, LB / L1 or L3 run, Start pause, Y / &#9651; map</span>
+      <b>Touch</b><span>Drag on the left to move, drag on the right to look, FIRE to shoot</span>
+    </div>
+    <p class="small portrait">Turn your phone sideways for the best view.</p>
+    <div class="row"><button class="big" id="play" disabled>Loading&hellip;</button>
+      <a href="../">2D version</a> <a href="../kindle/">Kindle edition</a></div>
+    <h2>3D top 10</h2>
+    <ol class="board" id="board"><li>Loading&hellip;</li></ol>
+  </div>
+</div>
+
+<div class="overlay" id="paused" hidden>
+  <div class="card"><h2>Paused</h2><p>Click, tap or press Start to carry on.</p>
+    <div class="row"><button class="big" id="resume">Resume</button></div></div>
+</div>
+
+<div class="overlay" id="over" hidden>
+  <div class="card">
+    <h2 id="overTitle">They got you.</h2>
+    <p>Score <b id="final" style="color:var(--gold)">0</b> &middot; <span id="summary"></span></p>
+    <div class="row"><input id="name" maxlength="16" placeholder="Your name"> <button class="big" id="save">Save score</button></div>
+    <p class="small" id="saveMsg"></p>
+    <div class="row"><button class="plain" id="again">Play again</button> <a href="../">2D version</a></div>
+    <h2>3D top 10</h2>
+    <ol class="board" id="board2"></ol>
+  </div>
+</div>
+
+<script src="../config.js"></script>
+<script>
+  // The shared game module (Rust + Parshwa libraries, compiled to WebAssembly) builds the levels and
+  // the guards' routes. Emscripten's loader reads this global.
+  var Module = {
+    print: function (t) { console.log(t); },
+    printErr: function (t) { console.warn(t); },
+    onRuntimeInitialized: function () { window.vaultWasm = Module; window.dispatchEvent(new Event("vault-wasm")); },
+  };
+</script>
+<script src="../vault-client.js"></script>
+<script type="module" src="main.js"></script>
+</body>
+</html>

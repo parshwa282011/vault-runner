@@ -7,18 +7,25 @@
 //!               LRU route cache, console logger
 //!   Dataforge   builds the JSON body for a leaderboard submission
 //!   Packetra    reads `?seed=` from the page URL (shared maps)
+//!
+//! three_d.rs builds the levels and guard routes for the 3D version (static/3d/).
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+
+mod three_d;
 
 use dataforge as df;
 use hostwell as hw;
 use packetra as pk;
 use playgrid as pg;
 
-const W: i32 = 31; // odd sizes so the maze has walls on every even row and column
-const H: i32 = 17;
+const W: i32 = 37; // odd sizes so the maze has walls on every even row and column
+const H: i32 = 21;
+const GUNS_PER_LEVEL: usize = 2;
+const SHOTS_PER_GUN: i32 = 2;
+const KILL_POINTS: i64 = 25;
 const FLOOR: i32 = 0;
 const WALL: i32 = 1;
 const PLAYER_STEP_MS: u64 = 130;
@@ -49,6 +56,10 @@ struct Game {
     exit: Spot,
     gems: Vec<Spot>,
     gems_total: i32,
+    guns: Vec<Spot>,
+    /// Shots left (each gun picked up adds SHOTS_PER_GUN; kept from level to level).
+    ammo: i32,
+    kills: i32,
     guards: Vec<Guard>,
     held: i32,
     queued: i32,
@@ -75,6 +86,8 @@ struct Kinds {
     caught: hw::hw_event_type,
     spawn: hw::hw_event_type,
     level: hw::hw_event_type,
+    gun: hw::hw_event_type,
+    kill: hw::hw_event_type,
 }
 
 thread_local! {
@@ -117,6 +130,13 @@ unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const hw::hw_event
         "caught"
     } else if e.type_ == k.spawn {
         "spawn"
+    } else if e.type_ == k.gun {
+        g.ammo += SHOTS_PER_GUN;
+        "gun"
+    } else if e.type_ == k.kill {
+        g.score += KILL_POINTS;
+        g.kills += 1;
+        "kill"
     } else {
         "level"
     };
@@ -260,6 +280,13 @@ impl Game {
                 self.gems.push(spot);
             }
         }
+        self.guns.clear();
+        while self.guns.len() < GUNS_PER_LEVEL {
+            let spot = self.random_floor();
+            if spot != self.player && spot != self.exit && !self.gems.contains(&spot) && !self.guns.contains(&spot) {
+                self.guns.push(spot);
+            }
+        }
         self.guards.clear();
         for _ in 0..(1 + self.level).min(8) {
             let spot = self.far_spot(14);
@@ -297,8 +324,10 @@ impl Game {
         self.game_ms < self.frozen_until_ms
     }
 
+    /// Touching a guard ends the run, except during a debug freeze: then the player phases
+    /// through guards (standing on one when the freeze ends still counts as caught).
     fn check_caught(&mut self) {
-        if self.status == PLAYING && self.guards.iter().any(|g| g.pos == self.player) {
+        if self.status == PLAYING && !self.frozen() && self.guards.iter().any(|g| g.pos == self.player) {
             self.post(self.kinds.caught, &format!("{},{}", self.player.0, self.player.1));
             self.status = OVER; // stop moving now; the listener records it too
         }
@@ -330,6 +359,10 @@ fn player_step(g: &mut Game) {
     if let Some(i) = g.gems.iter().position(|&s| s == target) {
         g.gems.remove(i);
         g.post(g.kinds.gem, &format!("{},{}", target.0, target.1));
+    }
+    if let Some(i) = g.guns.iter().position(|&s| s == target) {
+        g.guns.remove(i);
+        g.post(g.kinds.gun, &format!("{},{}", target.0, target.1));
     }
     g.check_caught();
     if g.status == PLAYING && target == g.exit && g.gems.is_empty() {
@@ -390,6 +423,9 @@ pub extern "C" fn vr_start(seed: u32, now_ms: f64) {
             exit: (W - 2, H - 2),
             gems: Vec::new(),
             gems_total: 0,
+            guns: Vec::new(),
+            ammo: 0,
+            kills: 0,
             guards: Vec::new(),
             held: 0,
             queued: 0,
@@ -420,7 +456,15 @@ pub extern "C" fn vr_start(seed: u32, now_ms: f64) {
             let _ = hw::hw_event_bus_subscribe(g.bus, kind, 0, Some(on_event), raw.cast(), ptr::null_mut());
             kind
         };
-        let kinds = Kinds { gem: register("gem"), exit: register("exit"), caught: register("caught"), spawn: register("spawn"), level: register("level") };
+        let kinds = Kinds {
+            gem: register("gem"),
+            exit: register("exit"),
+            caught: register("caught"),
+            spawn: register("spawn"),
+            level: register("level"),
+            gun: register("gun"),
+            kill: register("kill"),
+        };
         g.kinds = kinds;
         GAME = Box::into_raw(g);
         (*GAME).build_level();
@@ -498,12 +542,49 @@ pub extern "C" fn vr_state() -> *const i32 {
     for gem in &g.gems {
         s.extend([gem.0, gem.1]);
     }
+    s.extend([g.ammo, g.guns.len() as i32, g.kills]);
+    for gun in &g.guns {
+        s.extend([gun.0, gun.1]);
+    }
     g.state = s;
     g.state.as_ptr()
 }
 
+/// Shoots the guard on tile (gx, gy): it must be in the player's row or column with no wall in
+/// between, and the player needs a shot left. A hit removes the guard for the rest of the level
+/// and scores KILL_POINTS. Returns 1 on a hit, 0 otherwise (a miss costs nothing).
+#[no_mangle]
+pub extern "C" fn vr_shoot(gx: i32, gy: i32) -> i32 {
+    let Some(g) = game() else { return 0 };
+    let g = unsafe { &mut *g };
+    if g.status != PLAYING || g.ammo <= 0 {
+        return 0;
+    }
+    let target = (gx, gy);
+    let Some(i) = g.guards.iter().position(|guard| guard.pos == target) else { return 0 };
+    let (px, py) = g.player;
+    if target == g.player || (gx != px && gy != py) {
+        return 0;
+    }
+    let (dx, dy) = ((gx - px).signum(), (gy - py).signum());
+    let mut spot = (px + dx, py + dy);
+    while spot != target {
+        if !g.walkable(spot) {
+            return 0;
+        }
+        spot = (spot.0 + dx, spot.1 + dy);
+    }
+    g.ammo -= 1;
+    g.guards.remove(i);
+    g.post(g.kinds.kill, &format!("{gx},{gy}"));
+    unsafe {
+        let _ = hw::hw_event_bus_flush(g.bus, ptr::null_mut());
+    }
+    1
+}
+
 /// Debug: stops guards, reinforcements and the level clock for `ms` of game time; the player can
-/// still move. Returns 1 if it started, 0 if a freeze is already running or the game is over.
+/// still move, and can walk through guards. Returns 1 if it started, 0 if a freeze is already running or the game is over.
 #[no_mangle]
 pub extern "C" fn vr_freeze(ms: f64) -> i32 {
     let Some(g) = game() else { return 0 };
